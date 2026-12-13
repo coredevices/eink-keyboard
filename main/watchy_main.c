@@ -31,6 +31,8 @@ static void watch_uart_keyboard(void *unused)
             uint8_t pair[2] = {0, 0};
             if (uart_read_bytes(UART_NUM_0, pair, 2, pdMS_TO_TICKS(50)) == 2) {
                 ios_keyboard_push_event(pair[0], pair[1]);
+                if (pair[0] == IOS_KB_EVT_KEY_DOWN || pair[0] == IOS_KB_EVT_CONTROL)
+                    ESP_LOGI(TAG, "WATCHY_KB_RX,%u,0x%02x", pair[0], pair[1]);
             }
         }
     }

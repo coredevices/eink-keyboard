@@ -428,7 +428,21 @@ class SerialKeyboard:
 
     def _open(self):
         try:
-            ser = serial.Serial(self.port, self.baud, timeout=0.1)
+            if "usbserial" in self.port:
+                ser = serial.Serial()
+                ser.port = self.port
+                ser.baudrate = self.baud
+                ser.timeout = 0.1
+                ser.dtr = False
+                ser.rts = False
+                ser.open()
+                # Cleanly pulse EN (RTS) with IO0 high (DTR=False) so CP2104 boots app reliably.
+                ser.dtr = False
+                ser.rts = True
+                time.sleep(0.05)
+                ser.rts = False
+            else:
+                ser = serial.Serial(self.port, self.baud, timeout=0.1)
             with self.lock:
                 self.ser = ser
                 self.connected = True
@@ -452,7 +466,7 @@ class SerialKeyboard:
                 raw = ser.readline()
                 if raw:
                     line = raw.decode("utf-8", "replace").strip()
-                    if line and any(k in line for k in ("IOS_KB_", "PLAYER_DISPLAY_FULL", "WEB_GAMEPAD", "PLAYER_MENU")):
+                    if line and any(k in line for k in ("IOS_KB_", "WATCHY_KB_RX", "PLAYER_DISPLAY_FULL", "WEB_GAMEPAD", "PLAYER_MENU")):
                         with self.lock:
                             self.last_line = line
             except Exception as e:
@@ -505,10 +519,12 @@ class MultiSerialKeyboard:
         self.devices = [SerialKeyboard(p, baud) for p in ports]
 
     def send_kb_events(self, events) -> bool:
-        return any(d.send_kb_events(events) for d in self.devices)
+        results = [d.send_kb_events(events) for d in self.devices]
+        return any(results)
 
     def send_hw_event(self, cmd: int) -> bool:
-        return any(d.send_hw_event(cmd) for d in self.devices)
+        results = [d.send_hw_event(cmd) for d in self.devices]
+        return any(results)
 
     def status(self):
         devs = [d.status() for d in self.devices]

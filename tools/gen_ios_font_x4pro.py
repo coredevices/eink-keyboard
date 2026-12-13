@@ -7,35 +7,32 @@ from PIL import Image, ImageDraw, ImageFont
 FONT_PATH = "/System/Library/Fonts/SFNS.ttf"
 OUT_PATH = Path(__file__).resolve().parents[1] / "main/ios_font_x4pro.h"
 
-# Authentic iPhone Light keyboard sizes scaled to 480px portrait width (~1.23x iPhone 390pt):
-# - key:   30px regular for 42x56 letter/digit/symbol keycaps
-# - pop:   46px regular for enlarged iOS teardrop callout balloon
-# - mod:   19px regular for 123, ABC, #+=, space, return, status/FPS labels
-# - text:  28px regular for the iMessage composer input pill
-# - title: 22px regular for static top-half header
+# High-contrast crisp B/W Apple SF Pro weights for 220 PPI e-ink (480x800):
+# - key:   30px Medium for 42x56 letter/digit/symbol keycaps
+# - pop:   46px Medium for enlarged iOS teardrop callout balloon
+# - mod:   19px Semibold for 123, ABC, #+=, space, return, QuickType & status pills
+# - text:  28px Medium for the iMessage composer input pill
+# - title: 22px Medium for chat bubbles in the top half
 SPECS = [
-    ("ios_x4_font_key", 30, 1.06),
-    ("ios_x4_font_pop", 46, 1.04),
-    ("ios_x4_font_mod", 19, 1.15),
-    ("ios_x4_font_text", 28, 1.06),
-    ("ios_x4_font_title", 22, 1.12),
+    ("ios_x4_font_key", 30, "Medium", 112),
+    ("ios_x4_font_pop", 46, "Medium", 116),
+    ("ios_x4_font_mod", 19, "Semibold", 108),
+    ("ios_x4_font_text", 28, "Medium", 112),
+    ("ios_x4_font_title", 22, "Medium", 112),
 ]
 
 
-def quantize_2bit(alpha: int, gamma: float) -> int:
-    """Map 0..255 coverage to 2-bit ink opacity: 0=bg, 1=light, 2=dark, 3=black."""
-    if alpha < 36:
-        return 0
-    v = (alpha / 255.0) ** (1.0 / gamma)
-    if v < 0.36:
-        return 1
-    if v < 0.68:
-        return 2
-    return 3
+def quantize_2bit(alpha: int, thresh: int) -> int:
+    """Crisp high-contrast B/W ink threshold (0=white, 3=jet black) with zero muddy gray halo."""
+    return 3 if alpha >= thresh else 0
 
 
-def bake_font(name: str, px: int, gamma: float):
+def bake_font(name: str, px: int, weight: str, thresh: int):
     font = ImageFont.truetype(FONT_PATH, px)
+    try:
+        font.set_variation_by_name(weight)
+    except Exception:
+        pass
     ascent, descent = font.getmetrics()
     bbox_H = font.getbbox("H", anchor="ls")
     cap_top = bbox_H[1]
@@ -62,7 +59,7 @@ def bake_font(name: str, px: int, gamma: float):
         min_x, min_y, max_x, max_y = cw, ch_h, -1, -1
         for y in range(ch_h):
             for x in range(cw):
-                if quantize_2bit(pix[x, y], gamma) > 0:
+                if quantize_2bit(pix[x, y], thresh) > 0:
                     if x < min_x:
                         min_x = x
                     if y < min_y:
@@ -89,7 +86,7 @@ def bake_font(name: str, px: int, gamma: float):
                 for k in range(4):
                     px_x = min_x + bx * 4 + k
                     if px_x <= max_x:
-                        q = quantize_2bit(pix[px_x, y], gamma)
+                        q = quantize_2bit(pix[px_x, y], thresh)
                         b |= (q & 3) << (2 * k)
                 bitmap_bytes.append(b)
 
@@ -135,12 +132,12 @@ def main():
         "",
     ]
     total = 0
-    for name, px, gamma in SPECS:
-        src, nbytes = bake_font(name, px, gamma)
+    for name, px, weight, thresh in SPECS:
+        src, nbytes = bake_font(name, px, weight, thresh)
         parts.append(src)
         parts.append("")
         total += nbytes
-        print(f"{name} ({px}px): {nbytes} bytes")
+        print(f"{name} ({px}px {weight}): {nbytes} bytes")
     OUT_PATH.write_text("\n".join(parts))
     print(f"Wrote {OUT_PATH} ({total} bytes of glyph bitmaps)")
 

@@ -66,29 +66,29 @@ typedef struct {
     uint8_t clear_extra; /* extra pure-white clearing scans (0..3) after dark->white or dark->light */
 } profile_cfg_t;
 
-/* Asymmetric white-dominant profiles eliminate UC8279 black-outline ghosting while keeping
- * SHADE_L bright and uniform like iPhone Light keyboard (#D1D5DB). */
+/* High-contrast jet-black asymmetric profiles: longer black pulses (2F-4F) reach deep
+ * ink blackness matching stock DU, while stronger white pulses + clear_extra erase teardrops cleanly. */
 static const profile_cfg_t s_profiles[UC8279_PROFILE_COUNT] = {
     [UC8279_PROFILE_BALANCED] = {
-        .name = "CLEAN",
-        .frames_black = 1,
-        .frames_white = 3,
-        .target = {0, 1, 2, 7},
-        .clear_extra = 3,
+        .name = "BLACK",
+        .frames_black = 3,
+        .frames_white = 4,
+        .target = {0, 1, 2, 4},
+        .clear_extra = 2,
     },
     [UC8279_PROFILE_ULTRAFAST] = {
         .name = "FAST",
-        .frames_black = 1,
-        .frames_white = 2,
-        .target = {0, 1, 2, 6},
-        .clear_extra = 3,
+        .frames_black = 2,
+        .frames_white = 3,
+        .target = {0, 1, 2, 4},
+        .clear_extra = 1,
     },
     [UC8279_PROFILE_CRISP] = {
-        .name = "CRISP",
-        .frames_black = 2,
-        .frames_white = 4,
-        .target = {0, 1, 2, 5},
-        .clear_extra = 3,
+        .name = "DEEP",
+        .frames_black = 4,
+        .frames_white = 5,
+        .target = {0, 1, 2, 4},
+        .clear_extra = 2,
     },
 };
 
@@ -768,7 +768,10 @@ esp_err_t uc8279_fast_step(uc8279_scan_stats_t *stats)
     s_prev_cxb0 = drv_cxb0;
     s_prev_cxb1 = drv_cxb1;
 
-    if (err == ESP_OK) err = uc_partial_window(cx_b0, cx_b1, (uint16_t)cy0, (uint16_t)cy1);
+    /* UC8279 rev 0x68 silicon quirk: active PTL with x0 >= 400 glitches source byte cb=93/94
+     * (horizontal white band across y=744..751). Restrict only gates (cy0..cy1) with full x=0..799
+     * while top half holds OLD==NEW (0 V) — keeps partial gate speed without the white line. */
+    if (err == ESP_OK) err = uc_partial_window(0, 99, (uint16_t)cy0, (uint16_t)cy1);
     static const uint8_t psr_reg[2] = {0x37, 0x4D};
     if (err == ESP_OK) err = uc_cmd(UC_PSR, psr_reg, sizeof(psr_reg));
     if (err == ESP_OK) err = uc_cmd1(UC_VDCS, 0x24);

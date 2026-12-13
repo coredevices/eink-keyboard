@@ -189,9 +189,18 @@ def main():
     tap_point(ser, *SEND_PT, fid=0, hold_s=0.035, gap_s=0.050)
     type_fast_single(ser, "im typing during refresh", hold_s=0.035, gap_s=0.045)
     time.sleep(0.5)
+    tap_point(ser, *SEND_PT, fid=0, hold_s=0.04, gap_s=0.9)
+
+    print("=== TEST E + F: Bayesian spatial fat-finger + bigrams + missed-space / space-slip ===")
+    type_fast_single(ser, "i can type on this and see gkw fadt", hold_s=0.035, gap_s=0.045, jitter=5, y_offset=5)
+    tap_point(ser, *SEND_PT, fid=0, hold_s=0.04, gap_s=0.9)
+    type_fast_single(ser, "yiu can type fkr real thisbworks seehow", hold_s=0.035, gap_s=0.045, jitter=4, y_offset=5)
     tap_point(ser, *SEND_PT, fid=0, hold_s=0.04, gap_s=1.2)
+    # Leave a live word in the composer so OBS also verifies crisp composer text + QuickType pill!
+    type_fast_single(ser, "see gkw", hold_s=0.04, gap_s=0.05)
+    time.sleep(1.0)
     stD = query_state(ser, log_lines)
-    print("  State D:", stD)
+    print("  State Final:", stD)
     snap("3_final")
 
     stop_flag = True
@@ -204,6 +213,8 @@ def main():
         "side=L|msg=Hello world this is fast",
         "side=R|msg=Hello the keyboard works awesome",
         "side=L|msg=I'm typing during refresh",
+        "side=R|msg=I can type on this and see how fast",
+        "side=L|msg=You can type for real this works see how",
     ]
     print("\n=== VERIFICATION SUMMARY ===")
     for i, exp in enumerate(expected):
@@ -212,7 +223,7 @@ def main():
         print(f"  [{ok}] #{i}: got={got!r}  expect={exp!r}")
     assert sent_msgs == expected, f"Mismatch!\nGOT: {sent_msgs}\nEXP: {expected}"
     assert stD and "drop=0" in stD, f"Touch queue dropped frames: {stD}"
-    print("ALL 4 FAST REAL-TOUCH TESTS PASSED WITH 0 DROPPED KEYS!")
+    print("ALL 6 FAST REAL-TOUCH + BAYESIAN FAT-FINGER TESTS PASSED WITH 0 DROPPED KEYS!")
 
 
 if __name__ == "__main__":

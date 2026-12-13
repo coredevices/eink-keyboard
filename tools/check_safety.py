@@ -10,9 +10,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--config', type=Path, default=ROOT / 'sdkconfig')
 args = parser.parse_args()
 MODULE = ROOT / 'components/esp32-ws154'
-# The module's own tests fake the SPI driver; only its firmware sources are audited.
+# The module's own tests fake the SPI driver; x4pro_hw is a separate UC8279 target never linked into SSD1681 builds.
 directories = [ROOT / 'main', *(MODULE / 'components' if child == MODULE else child
-                                for child in sorted((ROOT / 'components').iterdir()) if child.is_dir())]
+                                for child in sorted((ROOT / 'components').iterdir())
+                                if child.is_dir() and child.name != 'x4pro_hw')]
 scan = [arg for directory in directories for arg in ('--scan', str(directory))]
 sys.exit(subprocess.run([sys.executable, str(ROOT / 'components/esp32-ws154/tools/check_safety.py'),
                          '--config', str(args.config), *scan]).returncode)

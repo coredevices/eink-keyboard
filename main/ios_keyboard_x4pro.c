@@ -1,6 +1,7 @@
 #include "ios_keyboard_x4pro.h"
 #include "ios_autocorrect.h"
 #include "ios_font_x4pro.h"
+#include "x4_watchfaces.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -184,6 +185,11 @@ typedef struct {
     /* Per-ID multi-touch finger tracker (supports fast 2-thumb rollover without drops/doubles) */
     finger_slot_t fingers[MAX_FINGERS];
     int64_t bksp_next_us;
+
+    /* 5x consecutive 123/ABC tap trigger for full-screen watchface FPS demo */
+    uint8_t abc_tap_streak;
+    int64_t abc_last_tap_us;
+    bool enter_watchface_demo;
 } x4_kb_state_t;
 
 /* Exact iPhone Light key layout scaled to 480px portrait width. */
@@ -1526,6 +1532,9 @@ static void commit_finger_slot(x4_kb_state_t *st, finger_slot_t *s, int64_t now_
 
 static void begin_touch_key(x4_kb_state_t *st, const kb_key_t *k, int key_idx, int64_t now_us)
 {
+    if (k->kind != KEY_PAGE_123) {
+        st->abc_tap_streak = 0;
+    }
     if (k->kind == KEY_CHAR) {
         spawn_popup(st, st->page, (uint8_t)key_idx, k->ch, true, now_us);
         st->last_type_us = now_us;
@@ -1552,6 +1561,17 @@ static void begin_touch_key(x4_kb_state_t *st, const kb_key_t *k, int key_idx, i
         st->page = (st->page == 0) ? 1 : 0;
         st->auto_page = false;
         st->last_type_us = now_us;
+        if (now_us - st->abc_last_tap_us <= 2500000LL) {
+            st->abc_tap_streak++;
+        } else {
+            st->abc_tap_streak = 1;
+        }
+        st->abc_last_tap_us = now_us;
+        if (st->abc_tap_streak >= 5) {
+            st->abc_tap_streak = 0;
+            st->page = 0;
+            st->enter_watchface_demo = true;
+        }
     } else if (k->kind == KEY_PAGE_SYM) {
         st->mod_flash_until[KEY_PAGE_SYM] = now_us + MOD_FLASH_US;
         st->page = (st->page == 1) ? 2 : 1;
@@ -1822,6 +1842,19 @@ void x4_keyboard_run(void)
             handle_serial_event(&st, &ev, now_us);
             last_activity_us = now_us;
             ui_dirty_from_input = true;
+        }
+
+        /* 3b) 5x ABC/123 tap triggers full-screen 3-watchface high-FPS demo mode! */
+        if (st.enter_watchface_demo) {
+            st.enter_watchface_demo = false;
+            st.abc_tap_streak = 0;
+            for (int i = 0; i < MAX_FINGERS; ++i) st.fingers[i].active = false;
+            for (int i = 0; i < MAX_POPUPS; ++i) st.popups[i].active = false;
+            x4_watchfaces_run_demo();
+            /* Drain any serial/button events queued while in demo mode */
+            while (pop_event(&ev)) {}
+            st.dirty_clean = true;
+            last_activity_us = esp_timer_get_time();
         }
 
         /* 4) Explicit full clean refresh if requested */

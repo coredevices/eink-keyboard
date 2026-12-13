@@ -61,6 +61,22 @@ void uc8279_fast_set_profile(uc8279_profile_t profile);
 uc8279_profile_t uc8279_fast_get_profile(void);
 const char *uc8279_fast_profile_name(uc8279_profile_t profile);
 
+/* --- Full-screen 480x800 high-FPS 1bpp video/watchface mode ---
+ * Framebuffer layout is native UC8279 controller scan order (480 gates x 100 bytes = 48,000 B):
+ *   gate cy = 479 - x (0..479), column byte cb = y >> 3 (0..99), bit = 0x80 >> (y & 7)
+ *   bit value: 1 = white, 0 = black. */
+#define X4_VID_FB_BYTES (X4_PANEL_W * (X4_PANEL_H / 8)) /* 48,000 bytes */
+
+/* Clean OTP full-screen clear (init_white ? white : black), then arm 1F fast-video LUT. */
+esp_err_t uc8279_fast_video_begin(bool init_white);
+
+/* Submit next 480x800 1bpp frame: waits for prior DRF, uploads only dirty rect, triggers next DRF
+ * asynchronously so CPU can render the following frame in parallel during panel BUSY! */
+esp_err_t uc8279_fast_video_present(const uint8_t *fb_1bpp, uc8279_scan_stats_t *stats);
+
+/* Finish in-flight video DRF, restore idle PLL/PTOUT, and power off rails cleanly. */
+esp_err_t uc8279_fast_video_end(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -22,7 +22,7 @@ static const char *TAG = "uc8279_fast";
 #define PIN_RST         14
 #define PIN_BUSY        6  /* Active LOW: 0 = busy, 1 = idle */
 
-#define UC_SPI_HZ       20000000
+#define UC_SPI_HZ       40000000
 #define UC_GATE_OFFSET  120
 #define UC_CTRL_W       800
 #define UC_CTRL_H       600
@@ -847,4 +847,368 @@ const char *uc8279_fast_profile_name(uc8279_profile_t profile)
 {
     if (profile >= UC8279_PROFILE_COUNT) return "?";
     return s_profiles[profile].name;
+}
+
+/* --- Full-Screen 480x800 High-FPS 1bpp Video / Watchface Engine --- */
+
+typedef struct {
+    bool dirty;
+    int cy0, cy1;
+    uint16_t cxb0, cxb1;
+} vid_rect_t;
+
+#define VID_BANDS 4
+
+static uint8_t *s_vid_old; /* 48,000 B staging (PSRAM or internal) */
+static uint8_t *s_vid_new; /* 48,000 B staging */
+static bool s_vid_active;
+static bool s_vid_inflight;
+static int64_t s_vid_drf_t0;
+static uint32_t s_vid_last_busy_us;
+static vid_rect_t s_vid_prev[VID_BANDS][2]; /* [band][0=OLD, 1=NEW] */
+
+static inline void vid_rect_add(vid_rect_t *r, int cy, uint16_t cxb0, uint16_t cxb1)
+{
+    if (!r->dirty) {
+        r->dirty = true;
+        r->cy0 = r->cy1 = cy;
+        r->cxb0 = cxb0;
+        r->cxb1 = cxb1;
+    } else {
+        if (cy < r->cy0) r->cy0 = cy;
+        if (cy > r->cy1) r->cy1 = cy;
+        if (cxb0 < r->cxb0) r->cxb0 = cxb0;
+        if (cxb1 > r->cxb1) r->cxb1 = cxb1;
+    }
+}
+
+static esp_err_t uc_fill_full_plane(uint8_t cmd, uint8_t byte_val)
+{
+    esp_err_t err = spi_send_bytes(false, &cmd, 1);
+    if (err != ESP_OK) return err;
+    memset(s_old_plane, byte_val, UC_BOT_PLANE_B); /* 24,000 B = 240 gates x 100 B */
+    /* 600 gates total: 120 + 240 + 240 = 60,000 bytes */
+    err = spi_send_bytes(true, s_old_plane, 120u * UC_FULL_ROW_B);
+    if (err == ESP_OK) err = spi_send_bytes(true, s_old_plane, 240u * UC_FULL_ROW_B);
+    if (err == ESP_OK) err = spi_send_bytes(true, s_old_plane, 240u * UC_FULL_ROW_B);
+    return err;
+}
+
+static esp_err_t uc_vid_upload_rect(uint8_t cmd, const uint8_t *plane48k,
+                                    uint16_t cx_b0, uint16_t cx_b1, int cy0, int cy1)
+{
+    const uint16_t row_bytes = (uint16_t)(cx_b1 - cx_b0 + 1);
+    const int max_gates = (int)(UC_BOT_PLANE_B / row_bytes);
+    for (int g = cy0; g <= cy1; g += max_gates) {
+        int g1 = g + max_gates - 1;
+        if (g1 > cy1) g1 = cy1;
+        int cnt = g1 - g + 1;
+        size_t bytes = (size_t)cnt * row_bytes;
+        if (row_bytes == UC_FULL_ROW_B) {
+            memcpy(s_old_plane, plane48k + (size_t)g * UC_FULL_ROW_B, bytes);
+        } else {
+            for (int i = 0; i < cnt; ++i) {
+                memcpy(s_old_plane + (size_t)i * row_bytes,
+                       plane48k + (size_t)(g + i) * UC_FULL_ROW_B + cx_b0, row_bytes);
+            }
+        }
+        esp_err_t err = uc_partial_window(cx_b0, cx_b1, (uint16_t)g, (uint16_t)g1);
+        if (err == ESP_OK) err = uc_cmd(cmd, s_old_plane, bytes);
+        if (err == ESP_OK) err = uc_cmd(UC_PTOUT, NULL, 0);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t uc_vid_wait_done(uint32_t timeout_ms)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    while (gpio_get_level(PIN_BUSY) == 0) {
+        int64_t rem_us = deadline - esp_timer_get_time();
+        if (rem_us <= 0) {
+            ESP_LOGW(TAG, "VID BUSY timeout (%lu ms)", (unsigned long)timeout_ms);
+            return ESP_ERR_TIMEOUT;
+        }
+        uint32_t wait_ticks = pdMS_TO_TICKS((uint32_t)(rem_us / 1000) + 1);
+        if (wait_ticks > pdMS_TO_TICKS(20)) wait_ticks = pdMS_TO_TICKS(20);
+        if (wait_ticks < 1) wait_ticks = 1;
+        (void)xSemaphoreTake(s_busy_sem, wait_ticks);
+    }
+    return ESP_OK;
+}
+
+esp_err_t uc8279_fast_video_begin(bool init_white)
+{
+    if (!s_vid_old) {
+        s_vid_old = heap_caps_malloc(X4_VID_FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_vid_old) s_vid_old = heap_caps_malloc(X4_VID_FB_BYTES, MALLOC_CAP_8BIT);
+    }
+    if (!s_vid_new) {
+        s_vid_new = heap_caps_malloc(X4_VID_FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_vid_new) s_vid_new = heap_caps_malloc(X4_VID_FB_BYTES, MALLOC_CAP_8BIT);
+    }
+    if (!s_vid_old || !s_vid_new) return ESP_ERR_NO_MEM;
+
+    if (s_vid_inflight) {
+        (void)uc_vid_wait_done(1500);
+        (void)uc_cmd(UC_PTOUT, NULL, 0);
+        s_vid_inflight = false;
+    }
+
+    s_fast_entered = false;
+    const uint8_t fill_new = init_white ? 0xFF : 0x00;
+    const uint8_t fill_old = init_white ? 0x00 : 0xFF;
+
+    /* 1) Stock OTP clean full-screen refresh to solid black or solid white. */
+    esp_err_t err = uc_fill_full_plane(UC_DTM1_OLD, fill_old);
+    if (err == ESP_OK) err = uc_fill_full_plane(UC_DTM2_NEW, fill_new);
+    if (err == ESP_OK) err = uc_cmd1(UC_CDI, 0x97);
+    if (err == ESP_OK) err = uc_cmd1(UC_CCSET, 0x02);
+    if (err == ESP_OK) err = uc_cmd1(UC_TSSET, 0x1E);
+    if (err == ESP_OK && !s_powered) {
+        err = uc_cmd(UC_PON, NULL, 0);
+        if (err == ESP_OK) err = uc_wait_idle(false, 3000);
+        if (err == ESP_OK) s_powered = true;
+    }
+    static const uint8_t psr_otp[2] = {0x17, 0x4D};
+    if (err == ESP_OK) err = uc_cmd(UC_PSR, psr_otp, sizeof(psr_otp));
+    if (err == ESP_OK) err = uc_cmd(UC_DRF, NULL, 0);
+    if (err == ESP_OK) err = uc_wait_idle(true, 6000);
+
+    /* 2) Zero both RAM planes (0,0 = KK hold everywhere), power-cycle rails to lock +-15 V. */
+    if (err == ESP_OK) err = uc_fill_full_plane(UC_DTM1_OLD, 0x00);
+    if (err == ESP_OK) err = uc_fill_full_plane(UC_DTM2_NEW, 0x00);
+    if (err == ESP_OK && s_powered) {
+        (void)uc_cmd(UC_POF, NULL, 0);
+        (void)uc_wait_idle(false, 2000);
+        s_powered = false;
+    }
+
+    /* 3) Enter fast +-15 V register LUT mode and load fastest 127 Hz (PLL 0x1F) + 0x2A=0x80 video LUT. */
+    if (err == ESP_OK) err = uc_enter_fast_mode();
+    static const uint8_t psr_reg[2] = {0x37, 0x4D};
+    static const uint8_t lopt_fast[3] = {0x80, 0x00, 0x00}; /* skips 2 idle LUT frames (-15.7 ms!) */
+    if (err == ESP_OK) err = uc_cmd(UC_PSR, psr_reg, sizeof(psr_reg));
+    if (err == ESP_OK) err = uc_cmd(0x2A, lopt_fast, sizeof(lopt_fast));
+    if (err == ESP_OK) err = uc_cmd1(UC_VDCS, 0x24);
+    if (err == ESP_OK) err = uc_cmd1(UC_PLL, 0x1F);
+
+    static const profile_cfg_t vid_prof = {
+        .name = "VID1F",
+        .frames_black = 1,
+        .frames_white = 1,
+        .target = {0, 0, 0, 1},
+        .clear_extra = 0,
+    };
+    uint8_t lut[UC_LUT_BYTES];
+    for (unsigned i = 0; i < 5 && err == ESP_OK; ++i) {
+        uc_build_lut(&vid_prof, i, lut);
+        err = uc_cmd((uint8_t)(UC_LUT_BASE + i), lut, UC_LUT_BYTES);
+    }
+
+    /* 4) Initialize bit-planar 4x48KB state inside s_px_state (192KB internal SRAM). */
+    memset(s_px_state, fill_new, X4_VID_FB_BYTES);                         /* vid_tgt */
+    memset(s_px_state + X4_VID_FB_BYTES, 0, 3u * X4_VID_FB_BYTES);         /* c0, c1, c2 */
+    memset(s_vid_old, 0, X4_VID_FB_BYTES);
+    memset(s_vid_new, 0, X4_VID_FB_BYTES);
+    s_vid_active = (err == ESP_OK);
+    s_vid_inflight = false;
+    memset(s_vid_prev, 0, sizeof(s_vid_prev));
+    s_vid_last_busy_us = 0;
+    ESP_LOGI(TAG, "UC8279_VID_BEGIN,white,%d,err,%d", (int)init_white, (int)err);
+    return err;
+}
+
+esp_err_t uc8279_fast_video_present(const uint8_t *fb_1bpp, uc8279_scan_stats_t *stats)
+{
+    if (stats) memset(stats, 0, sizeof(*stats));
+    if (!s_vid_active || !fb_1bpp) return ESP_ERR_INVALID_STATE;
+
+    int64_t t_start = esp_timer_get_time();
+
+    /* Step A (runs in parallel with prior DRF!): 32-pixel bit-planar state update (<0.3 ms!)
+     * with 4 vertical bands (Band 0 = top HUD y=0..63) x 2 planes (OLD / NEW) dirty rects. */
+    uint32_t *tgt32 = (uint32_t *)(s_px_state + 0u * X4_VID_FB_BYTES);
+    uint32_t *c0_32 = (uint32_t *)(s_px_state + 1u * X4_VID_FB_BYTES);
+    uint32_t *c1_32 = (uint32_t *)(s_px_state + 2u * X4_VID_FB_BYTES);
+    uint32_t *c2_32 = (uint32_t *)(s_px_state + 3u * X4_VID_FB_BYTES);
+    const uint32_t *fb32 = (const uint32_t *)fb_1bpp;
+    uint32_t *old32 = (uint32_t *)s_vid_old;
+    uint32_t *new32 = (uint32_t *)s_vid_new;
+
+    vid_rect_t cur[VID_BANDS][2];
+    memset(cur, 0, sizeof(cur));
+    int drv_cy0 = X4_PANEL_W, drv_cy1 = -1;
+    uint32_t active_words = 0;
+
+    for (int cy = 0; cy < X4_PANEL_W; ++cy) {
+        int base = cy * 25; /* 100 bytes / 4 = 25 uint32_t words per gate */
+        bool row_hit = false;
+        for (int w = 0; w < 25; ++w) {
+            int idx = base + w;
+            uint32_t nw = fb32[idx];
+            uint32_t tw = tgt32[idx];
+            uint32_t chg = nw ^ tw;
+            uint32_t c0 = c0_32[idx];
+            uint32_t c1 = c1_32[idx];
+            uint32_t c2 = c2_32[idx];
+
+            if ((chg | c0 | c1 | c2) == 0u) {
+                old32[idx] = 0u;
+                new32[idx] = 0u;
+                continue;
+            }
+            if (chg) {
+                /* 7 x 1F pulses (111b = 55 ms at 127 Hz) for both bright white and jet-black clear. */
+                tw = nw;
+                c0 |= chg;
+                c1 |= chg;
+                c2 |= chg;
+                tgt32[idx] = tw;
+            }
+            uint32_t act = c0 | c1 | c2;
+            uint32_t ow = act & ~tw; /* OLD=1, NEW=0 -> WK black pulse */
+            uint32_t nw_out = act & tw; /* OLD=0, NEW=1 -> KW white pulse */
+            old32[idx] = ow;
+            new32[idx] = nw_out;
+
+            /* Parallel 3-bit decrement across 32 pixels */
+            uint32_t b0 = act & ~c0;
+            c0 ^= act;
+            uint32_t b1 = b0 & ~c1;
+            c1 ^= b0;
+            c2 ^= b1;
+            c0_32[idx] = c0;
+            c1_32[idx] = c1;
+            c2_32[idx] = c2;
+
+            int band = (w <= 1) ? 0 : (w <= 8) ? 1 : (w <= 16) ? 2 : 3;
+            uint16_t cb0 = (uint16_t)(w * 4);
+            uint16_t cb1 = (uint16_t)(cb0 + 3);
+            if (cb1 > 99) cb1 = 99;
+            if (ow) vid_rect_add(&cur[band][0], cy, cb0, cb1);
+            if (nw_out) vid_rect_add(&cur[band][1], cy, cb0, cb1);
+
+            active_words++;
+            row_hit = true;
+        }
+        if (row_hit) {
+            if (cy < drv_cy0) drv_cy0 = cy;
+            if (cy > drv_cy1) drv_cy1 = cy;
+        }
+    }
+
+    /* Step B: Wait for prior in-flight DRF to finish before touching controller RAM. */
+    if (s_vid_inflight) {
+        esp_err_t werr = uc_vid_wait_done(1500);
+        int64_t t_idle = esp_timer_get_time();
+        s_vid_last_busy_us = (uint32_t)(t_idle - s_vid_drf_t0);
+        (void)uc_cmd(UC_PTOUT, NULL, 0);
+        s_vid_inflight = false;
+        if (werr != ESP_OK) return werr;
+    }
+
+    bool any_upload = (active_words > 0);
+    if (!any_upload) {
+        for (int b = 0; b < VID_BANDS && !any_upload; ++b) {
+            if (s_vid_prev[b][0].dirty || s_vid_prev[b][1].dirty) any_upload = true;
+        }
+    }
+    if (!any_upload) {
+        return ESP_OK;
+    }
+
+    /* Step C: Upload ONLY per-band, per-plane dirty rects (OLD & NEW independently!),
+     * keeping top HUD (band 0) isolated from DVD/Vortex and splitting Waterfall fronts! */
+    int64_t t_up0 = esp_timer_get_time();
+    esp_err_t err = ESP_OK;
+    uint32_t up_bytes_total = 0;
+
+    for (int b = 0; b < VID_BANDS && err == ESP_OK; ++b) {
+        for (int pl = 0; pl < 2 && err == ESP_OK; ++pl) {
+            const vid_rect_t *cr = &cur[b][pl];
+            const vid_rect_t *pr = &s_vid_prev[b][pl];
+            if (!cr->dirty && !pr->dirty) continue;
+
+            int cy0, cy1;
+            uint16_t cxb0, cxb1;
+            if (cr->dirty && pr->dirty) {
+                cy0 = cr->cy0 < pr->cy0 ? cr->cy0 : pr->cy0;
+                cy1 = cr->cy1 > pr->cy1 ? cr->cy1 : pr->cy1;
+                cxb0 = cr->cxb0 < pr->cxb0 ? cr->cxb0 : pr->cxb0;
+                cxb1 = cr->cxb1 > pr->cxb1 ? cr->cxb1 : pr->cxb1;
+            } else if (cr->dirty) {
+                cy0 = cr->cy0;
+                cy1 = cr->cy1;
+                cxb0 = cr->cxb0;
+                cxb1 = cr->cxb1;
+            } else {
+                cy0 = pr->cy0;
+                cy1 = pr->cy1;
+                cxb0 = pr->cxb0;
+                cxb1 = pr->cxb1;
+            }
+
+            err = uc_vid_upload_rect(pl ? UC_DTM2_NEW : UC_DTM1_OLD,
+                                     pl ? s_vid_new : s_vid_old,
+                                     cxb0, cxb1, cy0, cy1);
+            up_bytes_total += (uint32_t)(cy1 - cy0 + 1) * (uint32_t)(cxb1 - cxb0 + 1);
+            s_vid_prev[b][pl] = *cr;
+        }
+    }
+
+    if (err == ESP_OK && active_words > 0) {
+        /* Gate-only PTL (x=0..799, cy0..cy1) avoids UC8279 0x68 x0>=400 white-line glitch! */
+        err = uc_partial_window(0, 99, (uint16_t)drv_cy0, (uint16_t)drv_cy1);
+        static const uint8_t psr_reg[2] = {0x37, 0x4D};
+        if (err == ESP_OK) err = uc_cmd(UC_PSR, psr_reg, sizeof(psr_reg));
+        if (err == ESP_OK) err = uc_cmd1(UC_PLL, 0x1F);
+        if (err == ESP_OK) {
+            s_vid_drf_t0 = esp_timer_get_time();
+            err = uc_cmd(UC_DRF, NULL, 0);
+            if (err == ESP_OK) {
+                /* Wait briefly (~50-200 us) for BUSY to assert LOW so next frame won't race it. */
+                int64_t low_dl = esp_timer_get_time() + 4000LL;
+                while (gpio_get_level(PIN_BUSY) == 1 && esp_timer_get_time() < low_dl) {
+                    esp_rom_delay_us(20);
+                }
+                s_vid_inflight = true;
+            }
+        }
+    }
+
+    int64_t t_end = esp_timer_get_time();
+    if (stats) {
+        uint16_t drv_gates = (drv_cy1 >= drv_cy0) ? (uint16_t)(drv_cy1 - drv_cy0 + 1) : 0;
+        stats->upload_us = (uint32_t)(t_end - t_up0);
+        stats->busy_us = s_vid_last_busy_us;
+        stats->total_us = (uint32_t)(t_end - t_start);
+        stats->win_w = drv_gates;
+        stats->win_h = (uint16_t)(drv_gates ? ((up_bytes_total * 4u) / drv_gates) : 0);
+        stats->active_pixels = active_words * 32u;
+        stats->scanned = (err == ESP_OK && active_words > 0);
+    }
+    return err;
+}
+
+esp_err_t uc8279_fast_video_end(void)
+{
+    if (!s_vid_active) return ESP_OK;
+    if (s_vid_inflight) {
+        (void)uc_vid_wait_done(1500);
+        (void)uc_cmd(UC_PTOUT, NULL, 0);
+        s_vid_inflight = false;
+    }
+    static const uint8_t lopt_norm[3] = {0x00, 0x00, 0x00};
+    (void)uc_cmd(0x2A, lopt_norm, sizeof(lopt_norm));
+    (void)uc_cmd1(UC_PLL, 0x0E);
+    (void)uc_cmd(UC_PTOUT, NULL, 0);
+    (void)uc8279_fast_power_off();
+    memset(s_px_state, 0, X4_KB_W * X4_KB_H);
+    s_has_active = false;
+    s_prev_dirty = false;
+    s_vid_active = false;
+    memset(s_vid_prev, 0, sizeof(s_vid_prev));
+    ESP_LOGI(TAG, "UC8279_VID_END,ok");
+    return ESP_OK;
 }

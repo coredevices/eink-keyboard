@@ -16,9 +16,10 @@ Built on top of [kuslota/InkBoy](https://github.com/kuslota/InkBoy) (`epd_fast` 
 
 ## Hardware
 
-Both boards use a 1.54" 200×200 B/W SSD1681 e-paper panel:
-- **Waveshare ESP32-S3-ePaper-1.54 V2** (`esp32s3`, 8 MB flash, 8 MB Octal PSRAM, ES8311 speaker, USB-Serial/JTAG)
-- **SQFMI Watchy v1.0** (`esp32` ESP32-PICO-D4, 4 MB flash, no PSRAM, CP2104 UART0, VSPI SCK=18/MOSI=23/CS=5/DC=10/RST=9/BUSY=19; top-left GPIO25 = Clean Refresh, bottom-left GPIO26 = Clear)
+Supported boards:
+- **Waveshare ESP32-S3-ePaper-1.54 V2** (`esp32s3`, 200×200 SSD1681, 8 MB flash, 8 MB Octal PSRAM, ES8311 speaker, USB-Serial/JTAG)
+- **SQFMI Watchy v1.0** (`esp32` ESP32-PICO-D4, 200×200 SSD1681, 4 MB flash, no PSRAM, CP2104 UART0, VSPI SCK=18/MOSI=23/CS=5/DC=10/RST=9/BUSY=19; top-left GPIO25 = Clean Refresh, bottom-left GPIO26 = Clear)
+- **Xteink X4 Pro** (`esp32s3`, `-DBOARD=x4pro`, 480×800 UC8279 `0x68` + GT911 capacitive touchscreen @ `0x5D`, 16 MB flash, 8 MB Octal PSRAM, USB-Serial/JTAG; active fast refresh strictly constrained to bottom `480×400` half `y = 400..799` with static top half at 0 V; Back GPIO0 = Clean Refresh, Down GPIO7 = Clear, Up GPIO3 = cycle `2F-4G`/`1F-MAX`/`4F-HI` drive profile)
 
 ## Build & Flash (ESP-IDF v5.5+)
 
@@ -37,6 +38,19 @@ idf.py -p /dev/cu.usbmodem1034301 flash
 idf.py -B build-watchy -DIDF_TARGET=esp32 -DSDKCONFIG=build-watchy/sdkconfig -DSDKCONFIG_DEFAULTS=sdkconfig.watchy build
 python3 tools/check_safety.py --config build-watchy/sdkconfig
 idf.py -B build-watchy -p /dev/cu.usbserial-00C0AC9C flash
+```
+
+### Xteink X4 Pro (`esp32s3`, `-DBOARD=x4pro`)
+
+```sh
+idf.py -B build-x4pro -DIDF_TARGET=esp32s3 -DBOARD=x4pro -DSDKCONFIG=build-x4pro/sdkconfig -DSDKCONFIG_DEFAULTS=sdkconfig.x4pro build
+idf.py -B build-x4pro -p /dev/cu.usbmodem1034301 flash
+```
+
+Host PNG/PGM visual preview for Xteink X4 Pro (`480×800`):
+
+```sh
+cc -O2 -DHOST_PREVIEW -Imain main/ios_keyboard_x4pro.c -lm -o /tmp/x4_prev && /tmp/x4_prev /tmp/x4pro_preview.pgm
 ```
 
 ## Live Typing Webpage

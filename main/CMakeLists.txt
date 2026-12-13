@@ -1,4 +1,8 @@
-if(IDF_TARGET STREQUAL "esp32")
+if("$ENV{EINK_BOARD}" STREQUAL "x4pro")
+    idf_component_register(SRCS "x4pro_main.c" "ios_keyboard_x4pro.c"
+        INCLUDE_DIRS "."
+        REQUIRES x4pro_hw esp_timer esp_driver_gpio esp_driver_usb_serial_jtag esp_hw_support)
+elseif(IDF_TARGET STREQUAL "esp32")
     idf_component_register(SRCS "watchy_main.c" "ios_keyboard.c"
         INCLUDE_DIRS "."
         REQUIRES epd_fast ssd1681_fast esp_timer esp_driver_gpio esp_driver_uart esp_hw_support)

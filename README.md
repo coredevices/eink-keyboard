@@ -16,20 +16,27 @@ Built on top of [kuslota/InkBoy](https://github.com/kuslota/InkBoy) (`epd_fast` 
 
 ## Hardware
 
-- Waveshare **ESP32-S3-ePaper-1.54 V2** (ESP32-S3-PICO-1, 8 MB flash, 8 MB Octal PSRAM, 200×200 B/W SSD1681 e-paper, ES8311 audio) connected over USB-C.
+Both boards use a 1.54" 200×200 B/W SSD1681 e-paper panel:
+- **Waveshare ESP32-S3-ePaper-1.54 V2** (`esp32s3`, 8 MB flash, 8 MB Octal PSRAM, ES8311 speaker, USB-Serial/JTAG)
+- **SQFMI Watchy v1.0** (`esp32` ESP32-PICO-D4, 4 MB flash, no PSRAM, CP2104 UART0, VSPI SCK=18/MOSI=23/CS=5/DC=10/RST=9/BUSY=19; top-left GPIO25 = Clean Refresh, bottom-left GPIO26 = Clear)
 
 ## Build & Flash (ESP-IDF v5.5+)
 
+### Waveshare ESP32-S3-ePaper-1.54 V2 (`esp32s3`)
+
 ```sh
-# 1. Configure & build for ESP32-S3
 idf.py set-target esp32s3
 idf.py build
-
-# 2. Run panel safety audit before flashing
 python3 tools/check_safety.py
-
-# 3. Flash (replace port with your /dev/cu.usbmodem* or /dev/ttyACM*)
 idf.py -p /dev/cu.usbmodem1034301 flash
+```
+
+### Watchy v1.0 (`esp32`)
+
+```sh
+idf.py -B build-watchy -DIDF_TARGET=esp32 -DSDKCONFIG=build-watchy/sdkconfig -DSDKCONFIG_DEFAULTS=sdkconfig.watchy build
+python3 tools/check_safety.py --config build-watchy/sdkconfig
+idf.py -B build-watchy -p /dev/cu.usbserial-00C0AC9C flash
 ```
 
 ## Live Typing Webpage
@@ -38,7 +45,11 @@ Requires Python 3 + `pyserial`:
 
 ```sh
 pip install pyserial
-python3 tools/web_keyboard.py --port /dev/cu.usbmodem1034301 --http-port 8765
+# Single board (Waveshare or Watchy):
+python3 tools/web_keyboard.py --port /dev/cu.usbserial-00C0AC9C --http-port 8765
+
+# Or drive BOTH boards simultaneously side-by-side:
+python3 tools/web_keyboard.py --port /dev/cu.usbmodem1034301 /dev/cu.usbserial-00C0AC9C --http-port 8765
 ```
 
 Open **http://127.0.0.1:8765** and start typing on your computer keyboard. Controls on the page:

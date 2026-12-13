@@ -60,6 +60,6 @@ if args.config:
     text = args.config.read_text()
     for setting in ('CONFIG_SECURE_BOOT', 'CONFIG_SECURE_FLASH_ENC_ENABLED'):
         assert setting + '=y' not in text, f'Baseline must not enable {setting}'
-    assert 'CONFIG_IDF_TARGET="esp32s3"' in text
+    assert 'CONFIG_IDF_TARGET="esp32s3"' in text or 'CONFIG_IDF_TARGET="esp32"' in text
     check_ssd1681_config(text)
 print('PASS: reviewed command whitelist; no OTP/eFuse path; fixed VSL and bounded weak-W>L waveform/VSH2 presets; stock full profile; no raw voltage API')

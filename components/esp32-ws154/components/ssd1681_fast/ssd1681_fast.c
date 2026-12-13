@@ -275,13 +275,15 @@ esp_err_t ssd1681_create(const ssd1681_config_t *config, ssd1681_handle_t *out)
     d->completion = xSemaphoreCreateBinary();
     esp_err_t err = d->completion ? ESP_OK : ESP_ERR_NO_MEM;
     if (err != ESP_OK) goto fail;
-    /* Preload OFF before enabling the active-low power output. */
-    err = gpio_set_level(d->cfg.power, 1);
-    if (err != ESP_OK) goto fail;
-    gpio_config_t pins = {.pin_bit_mask = 1ULL << d->cfg.power,
-                          .mode = GPIO_MODE_OUTPUT};
-    err = gpio_config(&pins);
-    if (err != ESP_OK) goto fail;
+    /* Preload OFF before enabling the active-low power output (optional: power < 0 = hardwired). */
+    gpio_config_t pins = {.mode = GPIO_MODE_OUTPUT};
+    if (d->cfg.power >= 0) {
+        err = gpio_set_level(d->cfg.power, 1);
+        if (err != ESP_OK) goto fail;
+        pins.pin_bit_mask = 1ULL << d->cfg.power;
+        err = gpio_config(&pins);
+        if (err != ESP_OK) goto fail;
+    }
     pins.pin_bit_mask = (1ULL << d->cfg.rst) | (1ULL << d->cfg.dc);
     err = gpio_config(&pins);
     if (err != ESP_OK) goto fail;
@@ -326,7 +328,9 @@ esp_err_t ssd1681_power_on(ssd1681_handle_t d)
     heap_caps_free(d->gray_wave_planes);d->gray_wave_planes=NULL;
     d->fast_transport = false;
     d->vendor_skip_hold_frame = false;
-    ESP_RETURN_ON_ERROR(gpio_set_level(d->cfg.power, 0), TAG, "power on");
+    if (d->cfg.power >= 0) {
+        ESP_RETURN_ON_ERROR(gpio_set_level(d->cfg.power, 0), TAG, "power on");
+    }
     d->powered = true;
     vTaskDelay(pdMS_TO_TICKS(10));
     /* IDF 6.1 gpio_set_direction(OUTPUT) disconnects peripheral routing, so only GPIO controls are set
@@ -783,8 +787,10 @@ esp_err_t ssd1681_power_off(ssd1681_handle_t d)
         esp_err_t err = gpio_set_direction(signal_pins[i], GPIO_MODE_INPUT);
         if (result == ESP_OK) result = err;
     }
-    esp_err_t err = gpio_set_level(d->cfg.power, 1);
-    if (result == ESP_OK) result = err;
+    if (d->cfg.power >= 0) {
+        esp_err_t err = gpio_set_level(d->cfg.power, 1);
+        if (result == ESP_OK) result = err;
+    }
     ram_forget(d);
     d->powered = d->analog_on = d->full_done = false;
     d->vendor_profile = d->vendor_partial = false;

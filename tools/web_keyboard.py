@@ -394,8 +394,10 @@ async function pollStatus() {
     const r = await fetch('/status');
     const s = await r.json();
     const pill = document.getElementById('status');
-    pill.className = 'pill ' + (s.connected ? 'ok' : 'err');
-    pill.textContent = s.connected ? `USB OK · ${s.port.split('/').pop()}` : 'USB DISCONNECTED';
+    const devs = s.devices || [];
+    const up = devs.filter(d => d.connected).map(d => d.port.split('/').pop());
+    pill.className = 'pill ' + (up.length ? 'ok' : 'err');
+    pill.textContent = up.length ? `USB OK · ${up.join(' + ')}` : 'USB DISCONNECTED';
   } catch (e) {
     const pill = document.getElementById('status');
     pill.className = 'pill err';
@@ -498,7 +500,26 @@ class SerialKeyboard:
             return {"connected": self.connected, "port": self.port, "last_line": self.last_line}
 
 
-def make_handler(kb: SerialKeyboard):
+class MultiSerialKeyboard:
+    def __init__(self, ports, baud: int = 115200):
+        self.devices = [SerialKeyboard(p, baud) for p in ports]
+
+    def send_kb_events(self, events) -> bool:
+        return any(d.send_kb_events(events) for d in self.devices)
+
+    def send_hw_event(self, cmd: int) -> bool:
+        return any(d.send_hw_event(cmd) for d in self.devices)
+
+    def status(self):
+        devs = [d.status() for d in self.devices]
+        return {
+            "connected": any(d["connected"] for d in devs),
+            "port": ", ".join(d["port"] for d in devs),
+            "devices": devs,
+        }
+
+
+def make_handler(kb):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -546,14 +567,15 @@ def make_handler(kb: SerialKeyboard):
 
 def main():
     p = argparse.ArgumentParser(description="InkBoy live iPhone keyboard webpage")
-    p.add_argument("--port", default="/dev/cu.usbmodem1034301")
+    p.add_argument("--port", nargs="+", default=["/dev/cu.usbmodem1034301"],
+                   help="One or more serial ports to drive simultaneously")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--http-port", type=int, default=8765)
     args = p.parse_args()
 
-    kb = SerialKeyboard(args.port)
+    kb = MultiSerialKeyboard(args.port)
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(kb))
-    print(f"InkBoy iPhone keyboard listening on http://{args.host}:{args.http_port} -> {args.port}", flush=True)
+    print(f"InkBoy iPhone keyboard listening on http://{args.host}:{args.http_port} -> {', '.join(args.port)}", flush=True)
     srv.serve_forever()
 
 

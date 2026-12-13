@@ -9,13 +9,18 @@
 #include <string.h>
 
 #ifndef HOST_PREVIEW
+#include "sdkconfig.h"
+#ifdef CONFIG_IDF_TARGET_ESP32
+#include "driver/spi_master.h"
+#else
 #include "display_config.h"
-#include "fast_display.h"
 #include "game_audio.h"
-#include "game_view.h"
 #include "input.h"
-#include "player_fps.h"
 #include "screen.h"
+#endif
+#include "fast_display.h"
+#include "game_view.h"
+#include "player_fps.h"
 #include "ssd1681_fast.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -881,6 +886,7 @@ static bool pop_event(kb_evt_t *out)
     return true;
 }
 
+#ifndef CONFIG_IDF_TARGET_ESP32
 /* Soft damped iOS "Tock" key click (~4.5 ms at 31,250 Hz), followed by silence to clear I2S DMA. */
 static int16_t click_normal[GAME_AUDIO_BLOCK_SAMPLES];
 static int16_t click_mod[GAME_AUDIO_BLOCK_SAMPLES];
@@ -917,6 +923,9 @@ static void play_click(int tone)
     /* 3 silence blocks (1572 frames) completely clear the 6x256=1536-frame DMA ring. */
     for (int i = 0; i < 3; ++i) game_audio_submit(click_silence, GAME_AUDIO_BLOCK_SAMPLES);
 }
+#else
+static uint8_t watchy_panel[SSD1681_FRAME_BYTES];
+#endif
 
 static uint8_t fb_cur[KB_FB_BYTES];
 static uint8_t fb_prev[KB_FB_BYTES];
@@ -936,27 +945,41 @@ static void fb_to_binary(const uint8_t *fb, uint8_t *panel)
 
 void ios_keyboard_run(void)
 {
+#ifdef CONFIG_IDF_TARGET_ESP32
+    uint8_t *const panel = watchy_panel;
+    static const ssd1681_config_t watchy_cfg = {
+        .power = -1, .busy = 19, .rst = 9, .dc = 10, .cs = 5,
+        .clk = 18, .mosi = 23, .spi_host = SPI3_HOST, .spi_hz = SSD1681_SPI_HZ,
+    };
+    const ssd1681_config_t *epd_cfg = &watchy_cfg;
+#else
     uint8_t *const panel = screen_panel();
+    const ssd1681_config_t *epd_cfg = NULL;
+#endif
     const UBaseType_t caller_priority = uxTaskPriorityGet(NULL);
     vTaskPrioritySet(NULL, 20);
 
     ssd1681_handle_t d = NULL;
-    esp_err_t error = ssd1681_create(NULL, &d);
+    esp_err_t error = ssd1681_create(epd_cfg, &d);
     if (!error) error = ssd1681_enable_continuous_play(d);
 
     ios_kb_state_t st;
     int64_t now = esp_timer_get_time();
     kb_init_state(&st, now);
     (void)ios_kb_render(&st, now, fb_cur);
-    memcpy(fb_prev, fb_cur, sizeof(fb_prev));
-    fb_to_binary(fb_cur, panel);
 
+#ifdef CONFIG_IDF_TARGET_ESP32
+    /* No PSRAM on Watchy v1.0: disable the 120 KB PSRAM history buffer so 4-shade epd_fast fits in DRAM. */
+    const gray_adaptive_t no_psram = {0};
+    (void)fast_display_set_gray_adaptive(&no_psram);
+#else
     /* Ensure DISPLAY_GRAYSCALE mode so epd_fast drives all 4 shades cleanly. */
     display_config_t cfg = display_config_get();
     if (cfg.mode != DISPLAY_GRAYSCALE) {
         cfg.mode = DISPLAY_GRAYSCALE;
         display_config_set(&cfg);
     }
+#endif
     draw_fps_badge(fb_cur, 0);
     memcpy(fb_prev, fb_cur, sizeof(fb_prev));
     fb_to_binary(fb_cur, panel);
@@ -968,23 +991,28 @@ void ios_keyboard_run(void)
     bool analog_on = (error == ESP_OK);
     int64_t last_change = esp_timer_get_time();
     int64_t next_image = 0;
-    bool sound_playing = false;
     bool overlay_only = false;
     player_fps_t fps;
     player_fps_reset(&fps, last_change);
 
+#ifndef CONFIG_IDF_TARGET_ESP32
+    bool sound_playing = false;
     game_audio_set_volume(-15.0f);
     if (st.sound_on) {
         game_audio_set_enabled(true);
         game_audio_set_playing(true);
         sound_playing = true;
     }
+#endif
 
     ESP_LOGI(TAG, "IOS_KB_START,error,%d", error);
 
+#ifdef CONFIG_IDF_TARGET_ESP32
+    while (error == ESP_OK) {
+#else
     while (error == ESP_OK && !screen_failed()) {
         if (input_hardware_event()) break;
-
+#endif
         /* Drain all queued serial key events before rendering the next frame. */
         kb_evt_t ev;
         int click_tone = 0;
@@ -993,12 +1021,16 @@ void ios_keyboard_run(void)
             (void)kb_apply_event(&st, ev.kind, ev.value, esp_timer_get_time(), &tone);
             if (tone) click_tone = tone;
         }
+#ifndef CONFIG_IDF_TARGET_ESP32
         if (st.sound_on != sound_playing) {
             game_audio_set_enabled(st.sound_on);
             game_audio_set_playing(st.sound_on);
             sound_playing = st.sound_on;
         }
         if (click_tone && st.sound_on) play_click(click_tone);
+#else
+        (void)click_tone;
+#endif
 
         if (st.dirty_clean) {
             st.dirty_clean = false;
@@ -1063,8 +1095,9 @@ void ios_keyboard_run(void)
         }
     }
 
-    game_audio_set_playing(false);
     fast_display_set_gray_game(NULL);
+#ifndef CONFIG_IDF_TARGET_ESP32
+    game_audio_set_playing(false);
     if (error == ESP_OK && !screen_failed()) {
         if (screen_take_display(d, 1, analog_on)) d = NULL;
         else error = fast_display_finish(d, panel);
@@ -1072,6 +1105,11 @@ void ios_keyboard_run(void)
     esp_err_t off = ssd1681_destroy(d);
     if (error == ESP_OK) error = off;
     if (error != ESP_OK) screen_fail();
+#else
+    if (error == ESP_OK) error = fast_display_finish(d, panel);
+    esp_err_t off = ssd1681_destroy(d);
+    if (error == ESP_OK) error = off;
+#endif
     ESP_LOGI(TAG, "IOS_KB_END,error,%d", error);
     vTaskPrioritySet(NULL, caller_priority);
 }

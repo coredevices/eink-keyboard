@@ -120,8 +120,9 @@ static __attribute__((noinline)) unsigned route_budget(const target_policy_t *re
     const bool gray_routes=plan->adaptive_configured && gray_adaptive_gray_routes(&plan->adaptive);
     unsigned base=plan->budget[0][p.level][target];
     unsigned budget=plan->budget[p.remaining!=0][p.level][target];
-    unsigned steps=p.target==0 ? h->black_steps : p.target==3 ? h->white_steps :
-        gray_routes && h->origin<4 ? (p.target<h->origin ? h->black_steps : h->white_steps) : 0;
+    bool tracked=p.target==0 || p.target==3 || (gray_routes && h->origin<4);
+    bool want_dark=p.target==0 || (gray_routes && h->origin<4 && p.target<h->origin);
+    unsigned steps=(tracked && h->steps && h->darken==want_dark) ? h->steps : 0;
     int route=steps ? gray_adaptive_route(h->origin,p.target,target) : -1;
     if (!plan->adaptive_configured && route!=GRAY_ROUTE_LKL) route=-1;
     if(route>=0) {
@@ -296,15 +297,13 @@ static void complete_range(const gray_parallel_context_t *ctx, gray_plan_t *p,
                            unsigned begin, unsigned end, parallel_result_t *result)
 {
     int pending_delta=0;
-    uint8_t *restrict history=(uint8_t *)p->history;
+    gray_history_t *restrict history=p->history;
     gray_pixel_t *restrict pixels=p->pixel;
     uint8_t *restrict active_map=p->active;
     const uint8_t *restrict black_in=black, *restrict white_in=white;
     const uint8_t (*restrict pulse)[193][GRAY_DOSE_MAX+1]=ctx->pulse;
     const unsigned counted_targets=!history ? 0 :
         p->adaptive_configured && gray_adaptive_gray_routes(&p->adaptive) ? 0xfu : 0x9u;
-    _Static_assert(sizeof(gray_history_t)==3 && offsetof(gray_history_t,black_steps)==1 &&
-                   offsetof(gray_history_t,white_steps)==2,"history counters are indexed by direction");
     for (unsigned y=begin; y<end; ++y) {
         if(row_idle(active_map,y)) {  continue; }
         for(unsigned byte=y*25; byte<y*25+25; ++byte) {
@@ -334,9 +333,10 @@ static void complete_range(const gray_parallel_context_t *ctx, gray_plan_t *p,
                 if(remaining==delivered) { active &= ~(1u<<shift); --pending_delta; }
                 pixels[i].packed=(uint16_t)((state&0xf000u)|(remaining-delivered)<<8|next);
                 if((counted_targets>>shade)&1u) {
-                    uint8_t *counter=&history[i*3+2-darken];
-                    const unsigned count=*counter+delivered;
-                    *counter=(uint8_t)(count>255 ? 255 : count);
+                    gray_history_t *h=&history[i];
+                    unsigned count=(h->steps && h->darken==darken) ? h->steps+delivered : delivered;
+                    h->darken=darken;
+                    h->steps=count>15 ? 15 : count;
                 }
             }
             if(active!=active_before) active_map[byte]=(uint8_t)active;

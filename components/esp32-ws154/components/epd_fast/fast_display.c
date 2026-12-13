@@ -44,8 +44,10 @@ static unsigned gray_effective_waveform(void) {
 static esp_err_t gray_resources(bool history,bool buffers) {
     if (history && !gray_history_store) {
         gray_history_store=heap_caps_calloc(GRAY_PIXELS,sizeof(*gray_history_store),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if (!gray_history_store)
+            gray_history_store=heap_caps_calloc(GRAY_PIXELS,sizeof(*gray_history_store),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
         if (!gray_history_store) return ESP_ERR_NO_MEM;
-        for(unsigned i=0;i<GRAY_PIXELS;++i) gray_history_store[i].origin=4;
+        for(unsigned i=0;i<GRAY_PIXELS;++i) gray_history_store[i]=(gray_history_t){.origin=4};
     }
     if(buffers && !gray_weak_buffers) {
         gray_weak_buffers=heap_caps_calloc(2,SSD1681_FRAME_BYTES,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);

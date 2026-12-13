@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef HOST_PREVIEW
@@ -22,6 +23,7 @@
 #include "game_view.h"
 #include "player_fps.h"
 #include "ssd1681_fast.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -94,6 +96,7 @@ typedef struct {
 typedef struct {
     char text[KB_TEXT_MAX + 1];
     size_t text_len;
+    uint32_t text_gen;
     uint8_t page; /* 0=ABC, 1=123, 2=#+= */
     bool auto_page;
     bool shift_held;
@@ -609,18 +612,51 @@ static void draw_text_bar(uint8_t *fb, const ios_kb_state_t *st, int64_t now_us)
     }
 }
 
-static bool ios_kb_render(const ios_kb_state_t *st, int64_t now_us, uint8_t *fb)
+typedef struct {
+    uint8_t *fb; /* 10 KB cached static base (allocated after gray_plan_t so DRAM stays unfragmented) */
+    uint32_t kb_sig;
+    uint32_t text_gen;
+    int8_t cursor_state;
+    bool kb_valid;
+    bool text_valid;
+} kb_cache_t;
+
+static uint32_t kb_layer_sig(const ios_kb_state_t *st, int64_t now_us)
 {
-    /* Top single-line iOS composer bar. */
-    draw_text_bar(fb, st, now_us);
+    uint32_t sig = (uint32_t)st->page | ((uint32_t)kb_is_upper(st) << 3) | ((uint32_t)st->caps_lock << 4);
+    for (unsigned k = 0; k < 7; ++k) {
+        if (st->mod_held[k] || now_us < st->mod_flash_until[k]) sig |= (1u << (8 + k));
+    }
+    return sig;
+}
 
-    /* iOS Light keyboard tray background (SHADE_L). */
-    fill_rect(fb, 0, KB_TOP_H, KB_W, KB_H - KB_TOP_H, SHADE_L);
-
+static bool ios_kb_render_cached(const ios_kb_state_t *st, int64_t now_us, uint8_t *fb, kb_cache_t *cache)
+{
     kb_key_t keys[32];
     const unsigned key_count = build_page_keys(st->page, kb_is_upper(st), keys);
-    for (unsigned i = 0; i < key_count; ++i) {
-        draw_keycap(fb, &keys[i], st, now_us);
+
+    if (cache && cache->fb) {
+        int64_t idle_us = now_us - st->last_type_us;
+        int8_t cursor_on = ((idle_us < CURSOR_SOLID_AFTER_TYPE_US) ||
+                            (idle_us < CURSOR_IDLE_STOP_US && (((now_us / CURSOR_BLINK_US) & 1) == 0))) ? 1 : 0;
+        if (!cache->text_valid || cache->text_gen != st->text_gen || cache->cursor_state != cursor_on) {
+            draw_text_bar(cache->fb, st, now_us);
+            cache->text_gen = st->text_gen;
+            cache->cursor_state = cursor_on;
+            cache->text_valid = true;
+        }
+        uint32_t sig = kb_layer_sig(st, now_us);
+        if (!cache->kb_valid || cache->kb_sig != sig) {
+            fill_rect(cache->fb, 0, KB_TOP_H, KB_W, KB_H - KB_TOP_H, SHADE_L);
+            for (unsigned i = 0; i < key_count; ++i) draw_keycap(cache->fb, &keys[i], st, now_us);
+            cache->kb_sig = sig;
+            cache->kb_valid = true;
+        }
+        memcpy(fb, cache->fb, KB_FB_BYTES);
+    } else {
+        draw_text_bar(fb, st, now_us);
+        fill_rect(fb, 0, KB_TOP_H, KB_W, KB_H - KB_TOP_H, SHADE_L);
+        for (unsigned i = 0; i < key_count; ++i) draw_keycap(fb, &keys[i], st, now_us);
     }
 
     /* Draw active animated teardrop callout popups on top of everything (even Row 1 over divider!). */
@@ -639,6 +675,11 @@ static bool ios_kb_render(const ios_kb_state_t *st, int64_t now_us, uint8_t *fb)
         if (now_us < st->mod_flash_until[k]) animating = true;
     }
     return animating;
+}
+
+static bool ios_kb_render(const ios_kb_state_t *st, int64_t now_us, uint8_t *fb)
+{
+    return ios_kb_render_cached(st, now_us, fb, NULL);
 }
 
 static void kb_init_state(ios_kb_state_t *st, int64_t now_us)
@@ -746,6 +787,7 @@ static bool kb_apply_event(ios_kb_state_t *st, uint8_t kind, uint8_t value, int6
             st->mod_flash_until[KEY_BKSP] = now_us + MOD_FLASH_US;
             if (st->text_len > 0) {
                 st->text[--st->text_len] = '\0';
+                ++st->text_gen;
                 if (st->text_len == 0) st->shift_once = true;
             }
             *click_tone = 2; /* deeper delete click */
@@ -756,6 +798,7 @@ static bool kb_apply_event(ios_kb_state_t *st, uint8_t kind, uint8_t value, int6
             st->mod_flash_until[KEY_RETURN] = now_us + MOD_FLASH_US;
             st->text_len = 0;
             st->text[0] = '\0';
+            ++st->text_gen;
             st->shift_once = true;
             if (st->auto_page) { st->page = 0; st->auto_page = false; }
             *click_tone = 2;
@@ -767,6 +810,7 @@ static bool kb_apply_event(ios_kb_state_t *st, uint8_t kind, uint8_t value, int6
             if (st->text_len < KB_TEXT_MAX) {
                 st->text[st->text_len++] = ' ';
                 st->text[st->text_len] = '\0';
+                ++st->text_gen;
             }
             /* Auto-capitalize after ". ", "! ", "? " like iOS. */
             if (st->text_len >= 2) {
@@ -791,6 +835,7 @@ static bool kb_apply_event(ios_kb_state_t *st, uint8_t kind, uint8_t value, int6
             if (st->text_len < KB_TEXT_MAX) {
                 st->text[st->text_len++] = ch;
                 st->text[st->text_len] = '\0';
+                ++st->text_gen;
             }
             if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
                 st->shift_once = false;
@@ -840,6 +885,7 @@ static bool kb_apply_event(ios_kb_state_t *st, uint8_t kind, uint8_t value, int6
             case IOS_KB_CTL_CLEAR:
                 st->text_len = 0;
                 st->text[0] = '\0';
+                ++st->text_gen;
                 st->shift_once = true;
                 st->last_type_us = now_us;
                 return true;
@@ -968,11 +1014,7 @@ void ios_keyboard_run(void)
     kb_init_state(&st, now);
     (void)ios_kb_render(&st, now, fb_cur);
 
-#ifdef CONFIG_IDF_TARGET_ESP32
-    /* No PSRAM on Watchy v1.0: disable the 120 KB PSRAM history buffer so 4-shade epd_fast fits in DRAM. */
-    const gray_adaptive_t no_psram = {0};
-    (void)fast_display_set_gray_adaptive(&no_psram);
-#else
+#ifndef CONFIG_IDF_TARGET_ESP32
     /* Ensure DISPLAY_GRAYSCALE mode so epd_fast drives all 4 shades cleanly. */
     display_config_t cfg = display_config_get();
     if (cfg.mode != DISPLAY_GRAYSCALE) {
@@ -987,6 +1029,10 @@ void ios_keyboard_run(void)
 
     if (error == ESP_OK) error = ssd1681_power_on(d);
     if (error == ESP_OK) error = fast_display_full(d, panel, DISPLAY_GRAYSCALE);
+
+    /* Allocate 10 KB base-layer cache after gray_plan_t so DRAM stays unfragmented. */
+    kb_cache_t cache = {0};
+    cache.fb = heap_caps_malloc(KB_FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
     bool analog_on = (error == ESP_OK);
     int64_t last_change = esp_timer_get_time();
@@ -1005,7 +1051,9 @@ void ios_keyboard_run(void)
     }
 #endif
 
-    ESP_LOGI(TAG, "IOS_KB_START,error,%d", error);
+    ESP_LOGI(TAG, "IOS_KB_START,error,%d,cache,%u,free_dram,%u,largest,%u", error, cache.fb != NULL,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
 #ifdef CONFIG_IDF_TARGET_ESP32
     while (error == ESP_OK) {
@@ -1036,7 +1084,7 @@ void ios_keyboard_run(void)
             st.dirty_clean = false;
             now = esp_timer_get_time();
             kb_reap_popups(&st, now);
-            (void)ios_kb_render(&st, now, fb_cur);
+            (void)ios_kb_render_cached(&st, now, fb_cur, &cache);
             draw_fps_badge(fb_cur, st.fps_tenths);
             memcpy(fb_prev, fb_cur, sizeof(fb_prev));
             fb_to_binary(fb_cur, panel);
@@ -1055,7 +1103,7 @@ void ios_keyboard_run(void)
         bool content_changed = false;
         if (now >= next_image) {
             kb_reap_popups(&st, now);
-            (void)ios_kb_render(&st, now, fb_cur);
+            (void)ios_kb_render_cached(&st, now, fb_cur, &cache);
             draw_fps_badge(fb_cur, st.fps_tenths);
             if (memcmp(fb_cur, fb_prev, sizeof(fb_cur)) != 0) {
                 memcpy(fb_prev, fb_cur, sizeof(fb_prev));
@@ -1095,6 +1143,7 @@ void ios_keyboard_run(void)
         }
     }
 
+    free(cache.fb);
     fast_display_set_gray_game(NULL);
 #ifndef CONFIG_IDF_TARGET_ESP32
     game_audio_set_playing(false);

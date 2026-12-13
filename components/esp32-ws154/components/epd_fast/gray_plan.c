@@ -56,8 +56,9 @@ static void retarget(target_policy_t *plan, gray_pixel_t *p, gray_history_t *h,
     unsigned budget=p->remaining && base ? plan->scaled[0][base] : base;
     if (h) {
         bool gray_routes=plan->adaptive_configured && gray_adaptive_gray_routes(&plan->adaptive);
-        unsigned steps=p->target==0 ? h->black_steps : p->target==3 ? h->white_steps :
-            gray_routes && h->origin<4 ? (p->target<h->origin ? h->black_steps : h->white_steps) : 0;
+        bool tracked=p->target==0 || p->target==3 || (gray_routes && h->origin<4);
+        bool want_dark=p->target==0 || (gray_routes && h->origin<4 && p->target<h->origin);
+        unsigned steps=(tracked && h->steps && h->darken==want_dark) ? h->steps : 0;
         int route=steps ? gray_adaptive_route(h->origin,p->target,target) : -1;
         if (!plan->adaptive_configured && route!=GRAY_ROUTE_LKL) route=-1;
         if(route>=0) {
@@ -74,8 +75,7 @@ static void retarget(target_policy_t *plan, gray_pixel_t *p, gray_history_t *h,
                 if(gain) { budget=plan->scaled[route+1][base]; ++plan->history_reversals; }
             }
         }
-        h->origin=(target==0 || target==3 || gray_routes) && !p->remaining && p->level%64==0 ? p->level/64 : 4;
-        h->black_steps=h->white_steps=0;
+        *h=(gray_history_t){.origin=(uint8_t)((target==0 || target==3 || gray_routes) && !p->remaining && p->level%64==0 ? p->level/64 : 4)};
     }
     /* A model source rounded up to W during an interrupted transition must not
      * receive weakened darkening. Require the previous white dose to finish. */
@@ -150,11 +150,8 @@ void gray_plan_target(gray_plan_t *p, const uint8_t *binary, const uint8_t *game
                 bool was_pending = v->remaining != 0, weak;
                 retarget(&policy, v, history ? &h : NULL, target, &weak);
                 p->pixel[i].packed=value.packed;
-                if(history) {
-                    if(before.origin!=h.origin) history[i].origin=h.origin;
-                    if(before.black_steps!=h.black_steps) history[i].black_steps=h.black_steps;
-                    if(before.white_steps!=h.white_steps) history[i].white_steps=h.white_steps;
-                }
+                if(history && (before.origin!=h.origin || before.darken!=h.darken || before.steps!=h.steps))
+                    history[i]=h;
                 unsigned previous_weak=p->weak_wl[i/8];
                 unsigned next_weak=weak ? previous_weak|bit : previous_weak&~bit;
                 if(previous_weak!=next_weak) p->weak_wl[i/8]=next_weak;
@@ -251,9 +248,10 @@ static void complete_masks(gray_plan_t *p, const uint8_t *black, const uint8_t *
             if(delivered) {
                 p->pixel[i].packed=(state&0xf000u)|(remaining<<8)|(unsigned)level;
                 if(history && (shade==0 || shade==3 || gray_routes)) {
-                    uint8_t *counter=distance<0 ? &history[i].black_steps : &history[i].white_steps;
-                    unsigned count=*counter+delivered;
-                    *counter=count>255 ? 255 : count;
+                    bool is_dark=distance<0;
+                    unsigned count=(history[i].steps && history[i].darken==is_dark) ? history[i].steps+delivered : delivered;
+                    history[i].darken=is_dark;
+                    history[i].steps=count>15 ? 15 : count;
                 }
             }
             bits &= ~bit;

@@ -18,8 +18,14 @@ typedef union {
     uint16_t packed;
 } gray_pixel_t;
 /* Optional provenance. origin=4 means unclassified/clean, not a fifth shade.
- * Counts advance only after acknowledged delivery, including paired scans. */
-typedef struct { uint8_t origin, black_steps, white_steps; } gray_history_t;
+ * A pixel only steps in one direction per transition (max dose 12 <= 15),
+ * so origin (3b) + direction (1b) + saturating step count (4b) packs into 1 byte (40 KB total). */
+typedef struct {
+    uint8_t origin:3;
+    uint8_t darken:1;
+    uint8_t steps:4;
+} gray_history_t;
+_Static_assert(sizeof(gray_history_t) == 1, "Compact 1-byte per-pixel history");
 typedef struct {
     gray_pixel_t pixel[GRAY_PIXELS];
     uint8_t active[GRAY_PIXELS/8], previous_binary[GRAY_PIXELS/8], previous_game[GAME_VIEW_MAX_BYTES];

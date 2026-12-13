@@ -1,4 +1,5 @@
 #include "ios_keyboard_x4pro.h"
+#include "ios_autocorrect.h"
 #include "ios_font_x4pro.h"
 
 #include <math.h>
@@ -29,48 +30,61 @@ enum {
     SHADE_K = 3,
 };
 
-#define FB_W 480
-#define FB_H 400
+#define FB_W      480
+#define FB_H      400
 #define FB_STRIDE (FB_W / 4)
-#define FB_BYTES (FB_STRIDE * FB_H) /* 48,000 bytes */
-#define SCREEN_H 800
-#define BOT_Y0 400
+#define FB_BYTES  (FB_STRIDE * FB_H) /* 48,000 bytes */
+#define SCREEN_H  800
+#define BOT_Y0    400
 
-/* Bottom-half (480x400, local ly = 0..399) layout geometry. */
-#define TOOLBAR_H    30
+/* Bottom-half (480x400, local ly = 0..399) layout with QuickType predictive bar:
+ *   ly =   0..22 : Slim status + control pills + live FPS
+ *   ly =  25..73 : Rounded iMessage composer input pill + Send arrow
+ *   ly =  77..111: 3-slot iOS QuickType autocorrect / suggestion strip
+ *   ly = 112..399: 4-row iPhone Light keyboard (42x56 real thumb-sized keys) */
+#define TOOLBAR_H    24
 #define PILL_X       12
-#define PILL_Y       34
+#define PILL_Y       25
 #define PILL_W       456
-#define PILL_H       58
-#define PILL_R       24
-#define SEND_CX      440
+#define PILL_H       48
+#define PILL_R       22
+#define SEND_CX      442
 #define SEND_CY      (PILL_Y + PILL_H / 2)
-#define SEND_R       19
+#define SEND_R       17
 
-#define TRAY_Y0      102
-#define KEY_H        58
-#define ROW_PITCH    72
-#define ROW0_Y       112
+#define QT_Y0        77
+#define QT_H         34
+#define QT_SLOT_W    (FB_W / 3) /* 160 px per QuickType slot */
+
+#define TRAY_Y0      112
+#define KEY_H        56
+#define ROW_PITCH    70
+#define ROW0_Y       120
 #define ROW1_Y       (ROW0_Y + ROW_PITCH)
 #define ROW2_Y       (ROW1_Y + ROW_PITCH)
 #define ROW3_Y       (ROW2_Y + ROW_PITCH)
 #define KEY_R        8
 
+/* Natural human thumb-centroid offset (thumbs land ~5px below visually targeted key center). */
+#define TOUCH_Y_BIAS (-5)
+
 #define MAX_POPUPS   4
 #define TEXT_MAX     256
+#define CHAT_MAX     16
+#define CHAT_MSG_MAX 128
 
 /* Responsive timings (microseconds). */
-#define POPUP_GROW_US            48000
-#define POPUP_MIN_HOLD_US        95000
-#define POPUP_SHRINK_US          72000
-#define MOD_FLASH_US             110000
-#define DOUBLE_SHIFT_US          400000
-#define BKSP_REPEAT_DELAY_US     380000
-#define BKSP_REPEAT_PERIOD_US    110000
-#define CURSOR_BLINK_US          650000
-#define CURSOR_SOLID_US          650000
-#define CURSOR_IDLE_STOP_US      5000000
-#define IDLE_POWER_OFF_US        900000
+#define POPUP_GROW_US          45000
+#define POPUP_MIN_HOLD_US      85000
+#define POPUP_SHRINK_US        65000
+#define MOD_FLASH_US           100000
+#define DOUBLE_SHIFT_US        400000
+#define BKSP_REPEAT_DELAY_US   380000
+#define BKSP_REPEAT_PERIOD_US  110000
+#define CURSOR_BLINK_US        650000
+#define CURSOR_SOLID_US        650000
+#define CURSOR_IDLE_STOP_US    5000000
+#define IDLE_POWER_OFF_US      900000
 
 typedef enum {
     KEY_CHAR = 0,
@@ -106,10 +120,15 @@ typedef struct {
 } tool_btn_t;
 
 static const tool_btn_t s_tool_btns[3] = {
-    {12,  4, 68, 22, "Clean", X4_KB_CTL_CLEAN},
-    {86,  4, 66, 22, "Clear", X4_KB_CTL_CLEAR},
-    {158, 4, 84, 22, NULL,    X4_KB_CTL_CYCLE_PROFILE},
+    {12,  2, 64, 20, "Clean", X4_KB_CTL_CLEAN},
+    {82,  2, 62, 20, "Clear", X4_KB_CTL_CLEAR},
+    {150, 2, 74, 20, NULL,    X4_KB_CTL_CYCLE_PROFILE},
 };
+
+typedef struct {
+    char text[CHAT_MSG_MAX];
+    bool outgoing; /* true = right solid black bubble, false = left outlined white bubble */
+} chat_msg_t;
 
 typedef struct {
     char text[TEXT_MAX + 1];
@@ -121,6 +140,7 @@ typedef struct {
     bool shift_once;
     bool caps_lock;
     bool dirty_clean;
+    bool dirty_chat;
     uint16_t fps_tenths;
     char profile_label[12];
     int64_t last_type_us;
@@ -128,11 +148,26 @@ typedef struct {
     int64_t mod_flash_until[7];
     bool mod_held[7];
     kb_popup_t popups[MAX_POPUPS];
+
+    /* Autocorrect + QuickType + Backspace-undo state */
+    ios_ac_result_t ac;
+    uint8_t next_bonus[26];
+    bool undo_valid;
+    size_t undo_pos;       /* start offset of autocorrected word in text[] */
+    size_t undo_new_len;   /* length of replaced word + trailing delimiter */
+    char undo_raw[18];     /* original raw word before autocorrect */
+    char undo_delim;       /* trailing delimiter char (' ', '.', etc.) */
+
+    /* Alternating iMessage chat history (top half y = 0..399) */
+    chat_msg_t chat[CHAT_MAX];
+    int chat_count;
+    bool next_outgoing;
+
     /* Active capacitive touch tracking */
     bool touch_active;
     uint8_t touch_id;
-    int touch_key_idx;      /* -1 if not on a key */
-    int64_t bksp_next_us;   /* auto-repeat timer when holding backspace */
+    int touch_key_idx;
+    int64_t bksp_next_us;
 } x4_kb_state_t;
 
 /* Exact iPhone Light key layout scaled to 480px portrait width. */
@@ -316,6 +351,16 @@ static int measure_text(const ios_x4_font_t *font, const char *s)
     return w;
 }
 
+static int measure_text_n(const ios_x4_font_t *font, const char *s, int n)
+{
+    int w = 0;
+    for (int i = 0; i < n && s[i]; ++i) {
+        if (s[i] < 32 || s[i] > 126) continue;
+        w += font->glyphs[(unsigned)(s[i] - 32)].adv;
+    }
+    return w;
+}
+
 static void draw_text_line(uint8_t *fb, const ios_x4_font_t *font, const char *s,
                            int x, int baseline_y, uint8_t fg, int clip_x0, int clip_x1)
 {
@@ -324,6 +369,17 @@ static void draw_text_line(uint8_t *fb, const ios_x4_font_t *font, const char *s
         if (*s < 32 || *s > 126) continue;
         draw_glyph_clipped(fb, font, *s, pen, baseline_y, fg, clip_x0, clip_x1);
         pen += font->glyphs[(unsigned)(*s - 32)].adv;
+    }
+}
+
+static void draw_text_line_n(uint8_t *fb, const ios_x4_font_t *font, const char *s, int n,
+                             int x, int baseline_y, uint8_t fg, int clip_x0, int clip_x1)
+{
+    int pen = x;
+    for (int i = 0; i < n && s[i]; ++i) {
+        if (s[i] < 32 || s[i] > 126) continue;
+        draw_glyph_clipped(fb, font, s[i], pen, baseline_y, fg, clip_x0, clip_x1);
+        pen += font->glyphs[(unsigned)(s[i] - 32)].adv;
     }
 }
 
@@ -343,35 +399,37 @@ static void draw_centered_char(uint8_t *fb, const ios_x4_font_t *font, char ch,
     draw_glyph_clipped(fb, font, ch, pen_x, baseline_y, fg, 0, FB_W);
 }
 
-static void draw_centered_label(uint8_t *fb, const ios_x4_font_t *font, const char *s,
-                                int cx, int cy, uint8_t fg)
+static void draw_centered_label_clipped(uint8_t *fb, const ios_x4_font_t *font, const char *s,
+                                        int cx, int cy, uint8_t fg, int clip_x0, int clip_x1)
 {
     int w = measure_text(font, s);
     int pen_x = cx - w / 2;
+    if (pen_x < clip_x0) pen_x = clip_x0;
     int baseline_y = cy - font->cap_top / 2;
-    draw_text_line(fb, font, s, pen_x, baseline_y, fg, 0, FB_W);
+    draw_text_line(fb, font, s, pen_x, baseline_y, fg, clip_x0, clip_x1);
 }
 
-/* Crisp 2.4x vector iOS Shift upward arrow (hollow when off, solid when on, + underline for Caps). */
+static void draw_centered_label(uint8_t *fb, const ios_x4_font_t *font, const char *s,
+                                int cx, int cy, uint8_t fg)
+{
+    draw_centered_label_clipped(fb, font, s, cx, cy, fg, 0, FB_W);
+}
+
 static void draw_shift_icon(uint8_t *fb, int cx, int cy, bool filled, bool caps)
 {
     const int top = cy - 12;
-    /* Arrowhead: 12 rows tall (half-width 0..11) */
     for (int dy = 0; dy < 12; ++dy) {
         int hw = dy;
         int y = top + dy;
         if (filled) {
             fill_hline(fb, cx - hw, cx + hw, y, SHADE_K);
+        } else if (dy < 2) {
+            fill_hline(fb, cx - hw, cx + hw, y, SHADE_K);
         } else {
-            if (dy < 2) {
-                fill_hline(fb, cx - hw, cx + hw, y, SHADE_K);
-            } else {
-                fill_hline(fb, cx - hw, cx - hw + 2, y, SHADE_K);
-                fill_hline(fb, cx + hw - 2, cx + hw, y, SHADE_K);
-            }
+            fill_hline(fb, cx - hw, cx - hw + 2, y, SHADE_K);
+            fill_hline(fb, cx + hw - 2, cx + hw, y, SHADE_K);
         }
     }
-    /* Horizontal shoulder */
     if (!filled) {
         fill_hline(fb, cx - 11, cx - 5, top + 12, SHADE_K);
         fill_hline(fb, cx - 11, cx - 5, top + 13, SHADE_K);
@@ -380,7 +438,6 @@ static void draw_shift_icon(uint8_t *fb, int cx, int cy, bool filled, bool caps)
     } else {
         fill_hline(fb, cx - 11, cx + 11, top + 12, SHADE_K);
     }
-    /* Stem: 9 rows tall */
     int stem_h = caps ? 7 : 9;
     for (int dy = 12; dy < 12 + stem_h; ++dy) {
         int y = top + dy;
@@ -391,17 +448,14 @@ static void draw_shift_icon(uint8_t *fb, int cx, int cy, bool filled, bool caps)
             fill_hline(fb, cx + 3, cx + 5, y, SHADE_K);
         }
     }
-    /* Bottom of stem */
     fill_hline(fb, cx - 5, cx + 5, top + 12 + stem_h, SHADE_K);
     fill_hline(fb, cx - 5, cx + 5, top + 13 + stem_h, SHADE_K);
-    /* Caps lock underline bar */
     if (caps) {
         fill_hline(fb, cx - 6, cx + 6, top + 24, SHADE_K);
         fill_hline(fb, cx - 6, cx + 6, top + 25, SHADE_K);
     }
 }
 
-/* Crisp 2.4x vector iOS Backspace icon (pentagon housing + bold X). */
 static void draw_bksp_icon(uint8_t *fb, int cx, int cy, bool pressed, uint8_t bg)
 {
     const int half_h = 10;
@@ -424,7 +478,6 @@ static void draw_bksp_icon(uint8_t *fb, int cx, int cy, bool pressed, uint8_t bg
             fill_hline(fb, xr - 1, xr, y, SHADE_K);
         }
     }
-    /* Crisp bold X centered at (cx + 4, cy) */
     int xcx = cx + 4;
     for (int d = -4; d <= 4; ++d) {
         fill_hline(fb, xcx + d - 1, xcx + d, cy + d, fg);
@@ -432,15 +485,14 @@ static void draw_bksp_icon(uint8_t *fb, int cx, int cy, bool pressed, uint8_t bg
     }
 }
 
-/* Upward arrow inside the circular iMessage send button. */
 static void draw_send_arrow(uint8_t *fb, int cx, int cy, uint8_t fg)
 {
-    for (int dy = -8; dy <= 8; ++dy) {
+    for (int dy = -7; dy <= 7; ++dy) {
         fill_hline(fb, cx - 1, cx + 1, cy + dy, fg);
     }
-    for (int d = 0; d <= 6; ++d) {
-        fill_hline(fb, cx - d - 1, cx - d + 1, cy - 8 + d, fg);
-        fill_hline(fb, cx + d - 1, cx + d + 1, cy - 8 + d, fg);
+    for (int d = 0; d <= 5; ++d) {
+        fill_hline(fb, cx - d - 1, cx - d + 1, cy - 7 + d, fg);
+        fill_hline(fb, cx + d - 1, cx + d + 1, cy - 7 + d, fg);
     }
 }
 
@@ -456,10 +508,8 @@ static void draw_keycap(uint8_t *fb, const kb_key_t *k, bool pressed, bool shift
         bg = pressed ? SHADE_L : SHADE_W;
     }
 
-    /* Authentic iOS bottom drop shadow (2px subtle dark lip under key). */
     draw_round_rect(fb, k->x, k->y + 2, k->w, k->h, KEY_R, SHADE_D);
     if (is_mod && bg == SHADE_L) {
-        /* Distinct outline so modifier keycaps read clearly against the light gray tray. */
         draw_round_rect_border(fb, k->x, k->y, k->w, k->h, KEY_R, 1, bg, SHADE_D);
     } else {
         draw_round_rect(fb, k->x, k->y, k->w, k->h, KEY_R, bg);
@@ -479,23 +529,22 @@ static void draw_keycap(uint8_t *fb, const kb_key_t *k, bool pressed, bool shift
 }
 
 /* Signature iPhone enlarged teardrop key-preview callout balloon.
- * Guaranteed to stay cleanly inside ly >= 0 (y >= 400 bottom half) even for Row 0! */
+ * Uses a fine 1px crisp dark-gray outline (authentic iOS look + minimal black ink to clear!). */
 static void draw_ios_popup(uint8_t *fb, const kb_key_t *k, char glyph, float scale)
 {
     if (scale <= 0.05f) return;
 
-    int extra_w = (int)lroundf(30.0f * scale);
+    int extra_w = (int)lroundf(28.0f * scale);
     int head_w = k->w + extra_w;
-    int head_h = (int)lroundf(70.0f * scale);
+    int head_h = (int)lroundf(66.0f * scale);
     if (head_h < 22) head_h = 22;
-    int neck_h = (int)lroundf(16.0f * scale);
+    int neck_h = (int)lroundf(14.0f * scale);
     if (neck_h < 4) neck_h = 4;
 
     int k_l = k->x;
     int k_r = k->x + k->w - 1;
     int k_bot = k->y + k->h - 1;
 
-    /* Asymmetric iOS edge clamping for Q/P/1/0 so head stays comfortably inside 0..479. */
     int head_l = k->x + (k->w - head_w) / 2;
     if (head_l < 4) head_l = 4;
     if (head_l + head_w > FB_W - 4) head_l = FB_W - 4 - head_w;
@@ -504,13 +553,12 @@ static void draw_ios_popup(uint8_t *fb, const kb_key_t *k, char glyph, float sca
     int head_top = k->y - head_h - neck_h + 6;
     if (head_top < 4) head_top = 4;
     int head_bot = head_top + head_h - 1;
-    int head_r_corner = (scale > 0.65f) ? 14 : 9;
+    int head_r_corner = (scale > 0.65f) ? 13 : 8;
 
-    /* Compute horizontal span [lx, rx] of the unified teardrop silhouette at row y. */
     const int total_top = head_top;
     const int total_bot = k_bot;
 
-    /* 1) Subtle drop shadow offset (+2, +2) behind teardrop */
+    /* 1) Soft drop shadow (+1, +2) */
     for (int y = total_top; y <= total_bot; ++y) {
         int lx, rx;
         if (y <= head_bot) {
@@ -531,10 +579,10 @@ static void draw_ios_popup(uint8_t *fb, const kb_key_t *k, char glyph, float sca
             lx = k_l + inset;
             rx = k_r - inset;
         }
-        fill_hline(fb, lx + 2, rx + 2, y + 2, SHADE_D);
+        fill_hline(fb, lx + 1, rx + 2, y + 2, SHADE_D);
     }
 
-    /* 2) Crisp 2px continuous dark outline + pure white interior fill */
+    /* 2) Pure white teardrop fill + crisp 1px continuous SHADE_D hairline border (authentic iOS!) */
     int prev_lx = -1, prev_rx = -1;
     for (int y = total_top; y <= total_bot; ++y) {
         int lx, rx;
@@ -556,59 +604,126 @@ static void draw_ios_popup(uint8_t *fb, const kb_key_t *k, char glyph, float sca
             lx = k_l + inset;
             rx = k_r - inset;
         }
-        bool cap_row = (y <= total_top + 1) || (y >= total_bot - 1);
-        if (cap_row) {
-            fill_hline(fb, lx, rx, y, SHADE_K);
+        if (y == total_top || y == total_bot) {
+            fill_hline(fb, lx, rx, y, SHADE_D);
         } else {
             fill_hline(fb, lx, rx, y, SHADE_W);
-            int l_hi = (prev_lx >= 0 && prev_lx > lx) ? prev_lx : lx + 1;
             int l_lo = (prev_lx >= 0 && prev_lx < lx) ? prev_lx : lx;
-            int r_lo = (prev_rx >= 0 && prev_rx < rx) ? prev_rx : rx - 1;
+            int l_hi = (prev_lx >= 0 && prev_lx > lx) ? prev_lx : lx;
+            int r_lo = (prev_rx >= 0 && prev_rx < rx) ? prev_rx : rx;
             int r_hi = (prev_rx >= 0 && prev_rx > rx) ? prev_rx : rx;
-            if (l_hi < lx + 1) l_hi = lx + 1;
-            if (r_lo > rx - 1) r_lo = rx - 1;
-            fill_hline(fb, l_lo, l_hi, y, SHADE_K);
-            fill_hline(fb, r_lo, r_hi, y, SHADE_K);
+            fill_hline(fb, l_lo, l_hi, y, SHADE_D);
+            fill_hline(fb, r_lo, r_hi, y, SHADE_D);
         }
         prev_lx = lx;
         prev_rx = rx;
     }
 
-    /* Enlarged crisp SF Pro glyph centered in teardrop head */
     const ios_x4_font_t *pf = (scale >= 0.55f) ? &ios_x4_font_pop : &ios_x4_font_key;
     int gcx = (head_l + head_r) / 2;
     int gcy = (head_top + head_bot) / 2 + 1;
     draw_centered_char(fb, pf, glyph, gcx, gcy, SHADE_K, false, true);
 }
 
-/* Render static top half (y = 0..399, 480x400) drawn ONLY on boot / Clean Refresh. */
-static void render_static_top_half(uint8_t *top_fb)
+/* --- Alternating iMessage Chat Thread Renderer (Top Half y = 0..399) --- */
+
+typedef struct {
+    const char *start;
+    int len;
+    int px_w;
+} wrap_line_t;
+
+static int wrap_bubble_text(const ios_x4_font_t *font, const char *s, int max_w,
+                            wrap_line_t *lines, int max_lines)
 {
-    memset(top_fb, 0, FB_BYTES); /* pure white */
-
-    /* Minimal iMessage header bar */
-    draw_centered_label(top_fb, &ios_x4_font_text, "iMessage", FB_W / 2, 32, SHADE_K);
-    fill_hline(top_fb, 0, FB_W - 1, 64, SHADE_K);
-
-    /* Incoming bubble (left, clean rounded outline) */
-    draw_round_rect_border(top_fb, 20, 96, 396, 86, 20, 2, SHADE_W, SHADE_K);
-    draw_text_line(top_fb, &ios_x4_font_title, "Xteink X4 Pro - Touch Demo", 38, 130, SHADE_K, 24, 410);
-    draw_text_line(top_fb, &ios_x4_font_mod, "UC8279 0x68 + GT911 Capacitive Touch", 38, 162, SHADE_K, 24, 410);
-
-    /* Outgoing bubble (right, bold inverted iMessage style) */
-    draw_round_rect(top_fb, 114, 204, 346, 86, 20, SHADE_K);
-    draw_text_line(top_fb, &ios_x4_font_title, "Bottom 480x400 fast refresh", 134, 238, SHADE_W, 120, 454);
-    draw_text_line(top_fb, &ios_x4_font_mod, "Top half stays static at 0 V", 134, 270, SHADE_W, 120, 454);
-
-    /* Subtle hairline boundary at y = 399 marking the exact 480x400 split */
-    draw_centered_label(top_fb, &ios_x4_font_mod, "Active refresh constrained below this line (480x400)",
-                        FB_W / 2, 376, SHADE_K);
-    for (int x = 0; x < FB_W; x += 6) {
-        fill_hline(top_fb, x, x + 2, 398, SHADE_K);
+    int nlines = 0;
+    const char *p = s;
+    while (*p && nlines < max_lines) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        const char *line_start = p;
+        const char *last_space = NULL;
+        int w = 0;
+        int last_space_w = 0;
+        while (*p) {
+            char c = *p;
+            int adv = (c >= 32 && c <= 126) ? font->glyphs[(unsigned)(c - 32)].adv : 0;
+            if (w + adv > max_w && p > line_start) break;
+            w += adv;
+            if (c == ' ') {
+                last_space = p;
+                last_space_w = w - adv;
+            }
+            ++p;
+        }
+        if (*p && last_space && last_space > line_start) {
+            lines[nlines++] = (wrap_line_t){line_start, (int)(last_space - line_start), last_space_w};
+            p = last_space + 1;
+        } else {
+            int len = (int)(p - line_start);
+            while (len > 0 && line_start[len - 1] == ' ') --len;
+            lines[nlines++] = (wrap_line_t){line_start, len, measure_text_n(font, line_start, len)};
+        }
     }
+    return nlines;
 }
 
-/* Cached static bottom-half keyboard tray (rebuilt only on page/shift/caps change). */
+static void render_chat_top_half(uint8_t *top_fb, const x4_kb_state_t *st)
+{
+    memset(top_fb, 0, FB_BYTES);
+
+    /* Minimal iOS iMessage top navigation bar (y = 0..52) */
+    draw_centered_label(top_fb, &ios_x4_font_text, "iMessage", FB_W / 2, 26, SHADE_K);
+    fill_hline(top_fb, 0, FB_W - 1, 52, SHADE_K);
+
+    /* Layout bubbles bottom-up from y = 388 toward y = 58 so newest messages anchor above input! */
+    const ios_x4_font_t *font = &ios_x4_font_title; /* 22px crisp SF Pro */
+    const int line_h = 26;
+    const int pad_x = 16;
+    const int pad_y = 10;
+    const int max_text_w = 320;
+    const int gap_y = 10;
+    int cur_bot = 388;
+
+    for (int m = st->chat_count - 1; m >= 0 && cur_bot > 64; --m) {
+        const chat_msg_t *msg = &st->chat[m];
+        wrap_line_t lines[6];
+        int nl = wrap_bubble_text(font, msg->text, max_text_w, lines, 6);
+        if (nl == 0) continue;
+
+        int content_w = 0;
+        for (int i = 0; i < nl; ++i) {
+            if (lines[i].px_w > content_w) content_w = lines[i].px_w;
+        }
+        int bw = content_w + pad_x * 2;
+        if (bw < 56) bw = 56;
+        int bh = nl * line_h + pad_y * 2 - 4;
+        int by = cur_bot - bh;
+        if (by < 58) break; /* older messages scroll cleanly off the top */
+
+        int bx = msg->outgoing ? (FB_W - 16 - bw) : 16;
+        int r = (bh < 44) ? (bh / 2) : 20;
+
+        if (msg->outgoing) {
+            draw_round_rect(top_fb, bx, by, bw, bh, r, SHADE_K);
+        } else {
+            draw_round_rect_border(top_fb, bx, by, bw, bh, r, 2, SHADE_W, SHADE_K);
+        }
+        uint8_t fg = msg->outgoing ? SHADE_W : SHADE_K;
+        for (int i = 0; i < nl; ++i) {
+            int baseline_y = by + pad_y + i * line_h - font->cap_top;
+            draw_text_line_n(top_fb, font, lines[i].start, lines[i].len,
+                             bx + pad_x, baseline_y, fg, bx + 4, bx + bw - 4);
+        }
+        cur_bot = by - gap_y;
+    }
+
+    /* Hairline bottom separator at y = 399 marking the 480x400 fast-refresh boundary */
+    fill_hline(top_fb, 0, FB_W - 1, 399, SHADE_K);
+}
+
+/* --- Bottom-Half (480x400) Keyboard + QuickType Renderer --- */
+
 static uint8_t *s_base_fb;
 static bool s_base_valid;
 static uint8_t s_base_page;
@@ -617,14 +732,57 @@ static bool s_base_caps;
 
 static void build_base_bottom(uint8_t *base, uint8_t page, bool upper, bool caps_lock)
 {
-    memset(base, 0, FB_BYTES); /* pure white top bar + composer area */
-    fill_hline(base, 0, FB_W - 1, TRAY_Y0, SHADE_D);
-    fill_rect(base, 0, TRAY_Y0 + 1, FB_W, FB_H - TRAY_Y0 - 1, SHADE_L);
+    memset(base, 0, FB_BYTES);
+    fill_hline(base, 0, FB_W - 1, QT_Y0 - 1, SHADE_D);
+    fill_rect(base, 0, QT_Y0, FB_W, FB_H - QT_Y0, SHADE_L);
 
     kb_key_t keys[36];
     unsigned nkeys = build_page_keys(page, upper, keys);
     for (unsigned i = 0; i < nkeys; ++i) {
         draw_keycap(base, &keys[i], false, upper, caps_lock);
+    }
+}
+
+static void render_quicktype_bar(uint8_t *fb, const x4_kb_state_t *st)
+{
+    /* Subtle dividers between the 3 iOS QuickType suggestion slots */
+    fill_rect(fb, QT_SLOT_W, QT_Y0 + 6, 1, QT_H - 12, SHADE_D);
+    fill_rect(fb, QT_SLOT_W * 2, QT_Y0 + 6, 1, QT_H - 12, SHADE_D);
+    fill_hline(fb, 0, FB_W - 1, TRAY_Y0 - 1, SHADE_D);
+
+    char slot0[22] = {0};
+    const char *slot1 = "";
+    const char *slot2 = "";
+    bool highlight_center = false;
+
+    if (st->ac.has_word && st->ac.raw[0]) {
+        snprintf(slot0, sizeof(slot0), "\"%s\"", st->ac.raw);
+        slot1 = st->ac.best[0] ? st->ac.best : st->ac.raw;
+        slot2 = st->ac.alt;
+        highlight_center = st->ac.auto_apply;
+    } else {
+        /* Classic iOS starter suggestions when field/word is empty */
+        strcpy(slot0, "I");
+        slot1 = "The";
+        slot2 = "Hey";
+    }
+
+    int cy = QT_Y0 + QT_H / 2;
+    if (highlight_center) {
+        /* Crisp white pill highlight indicates Space/Return will auto-apply this correction! */
+        draw_round_rect(fb, QT_SLOT_W + 6, QT_Y0 + 3, QT_SLOT_W - 12, QT_H - 6, 6, SHADE_W);
+    }
+    if (slot0[0]) {
+        draw_centered_label_clipped(fb, &ios_x4_font_mod, slot0, QT_SLOT_W / 2, cy,
+                                    SHADE_K, 4, QT_SLOT_W - 4);
+    }
+    if (slot1[0]) {
+        draw_centered_label_clipped(fb, &ios_x4_font_mod, slot1, QT_SLOT_W + QT_SLOT_W / 2, cy,
+                                    SHADE_K, QT_SLOT_W + 6, QT_SLOT_W * 2 - 6);
+    }
+    if (slot2[0]) {
+        draw_centered_label_clipped(fb, &ios_x4_font_mod, slot2, QT_SLOT_W * 2 + QT_SLOT_W / 2, cy,
+                                    SHADE_K, QT_SLOT_W * 2 + 4, FB_W - 4);
     }
 }
 
@@ -641,11 +799,11 @@ static void render_bottom_frame(uint8_t *fb, const x4_kb_state_t *st, int64_t no
     }
     memcpy(fb, s_base_fb, FB_BYTES);
 
-    /* 1) Top status + tappable control pills (ly = 0..29) */
+    /* 1) Slim top status & control pills (ly = 0..22) */
     for (int i = 0; i < 3; ++i) {
         const tool_btn_t *b = &s_tool_btns[i];
         const char *lbl = b->label ? b->label : st->profile_label;
-        draw_round_rect_border(fb, b->x, b->y, b->w, b->h, 6, 1, SHADE_W, SHADE_D);
+        draw_round_rect_border(fb, b->x, b->y, b->w, b->h, 5, 1, SHADE_W, SHADE_D);
         draw_centered_label(fb, &ios_x4_font_mod, lbl, b->x + b->w / 2, b->y + b->h / 2, SHADE_K);
     }
     char fps_buf[20];
@@ -655,10 +813,10 @@ static void render_bottom_frame(uint8_t *fb, const x4_kb_state_t *st, int64_t no
         snprintf(fps_buf, sizeof(fps_buf), "-- FPS");
     }
     int fw = measure_text(&ios_x4_font_mod, fps_buf);
-    int fbase = 15 - ios_x4_font_mod.cap_top / 2;
-    draw_text_line(fb, &ios_x4_font_mod, fps_buf, FB_W - 14 - fw, fbase, SHADE_K, 250, FB_W - 8);
+    int fbase = 12 - ios_x4_font_mod.cap_top / 2;
+    draw_text_line(fb, &ios_x4_font_mod, fps_buf, FB_W - 14 - fw, fbase, SHADE_K, 240, FB_W - 8);
 
-    /* 2) iMessage rounded composer input pill (ly = 34..92) */
+    /* 2) iMessage rounded composer input pill (ly = 25..73) */
     draw_round_rect_border(fb, PILL_X, PILL_Y, PILL_W, PILL_H, PILL_R, 2, SHADE_W, SHADE_D);
     const int text_clip_l = PILL_X + 18;
     const int text_clip_r = SEND_CX - SEND_R - 10;
@@ -673,7 +831,7 @@ static void render_bottom_frame(uint8_t *fb, const x4_kb_state_t *st, int64_t no
         draw_text_line(fb, &ios_x4_font_text, "iMessage", text_clip_l, text_baseline,
                        SHADE_L, text_clip_l, text_clip_r);
         if (cursor_on) {
-            fill_rect(fb, text_clip_l, PILL_Y + 13, 3, 32, SHADE_K);
+            fill_rect(fb, text_clip_l, PILL_Y + 9, 3, 30, SHADE_K);
         }
     } else {
         int tw = measure_text(&ios_x4_font_text, st->text);
@@ -683,14 +841,16 @@ static void render_bottom_frame(uint8_t *fb, const x4_kb_state_t *st, int64_t no
         if (cursor_on) {
             int cx = start_x + tw + 3;
             if (cx > text_clip_r - 4) cx = text_clip_r - 4;
-            fill_rect(fb, cx, PILL_Y + 13, 3, 32, SHADE_K);
+            fill_rect(fb, cx, PILL_Y + 9, 3, 30, SHADE_K);
         }
     }
-    /* Circular send button inside pill right */
     draw_circle(fb, SEND_CX, SEND_CY, SEND_R, st->text_len > 0 ? SHADE_K : SHADE_L);
     draw_send_arrow(fb, SEND_CX, SEND_CY, SHADE_W);
 
-    /* 3) Highlight any currently pressed modifier / space / return key */
+    /* 3) 3-slot iOS QuickType autocorrect / prediction bar (ly = 77..111) */
+    render_quicktype_bar(fb, st);
+
+    /* 4) Highlight any pressed modifier / space / return key */
     kb_key_t keys[36];
     unsigned nkeys = build_page_keys(st->page, upper, keys);
     for (unsigned i = 0; i < nkeys; ++i) {
@@ -702,7 +862,7 @@ static void render_bottom_frame(uint8_t *fb, const x4_kb_state_t *st, int64_t no
         }
     }
 
-    /* 4) Floating iOS teardrop callout balloons (painted on top of tray + composer pill!) */
+    /* 5) Floating iOS teardrop callout balloons */
     for (int p = 0; p < MAX_POPUPS; ++p) {
         const kb_popup_t *pop = &st->popups[p];
         if (!pop->active || pop->page != st->page || pop->key_idx >= nkeys) continue;
@@ -724,20 +884,164 @@ static void render_bottom_frame(uint8_t *fb, const x4_kb_state_t *st, int64_t no
     }
 }
 
-/* --- Keyboard State & Touch Hit-Testing Helpers --- */
+/* --- Autocorrect, Chat Send & Forgiving iPhone Touch Engine --- */
+
+static size_t current_word_start(const x4_kb_state_t *st)
+{
+    size_t i = st->text_len;
+    while (i > 0) {
+        char c = st->text[i - 1];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'') {
+            --i;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+static void refresh_autocorrect(x4_kb_state_t *st)
+{
+    size_t ws = current_word_start(st);
+    int wlen = (int)(st->text_len - ws);
+    ios_ac_suggest(st->text + ws, wlen, &st->ac);
+    ios_ac_next_letter_bonus(st->text + ws, wlen, st->next_bonus);
+}
+
+static void replace_current_word(x4_kb_state_t *st, const char *replacement, char trailing,
+                                 bool record_undo, int64_t now_us)
+{
+    size_t ws = current_word_start(st);
+    size_t old_len = st->text_len - ws;
+    size_t rep_len = strlen(replacement);
+    size_t add_delim = trailing ? 1u : 0u;
+
+    if (record_undo && old_len > 0 && old_len < sizeof(st->undo_raw)) {
+        memcpy(st->undo_raw, st->text + ws, old_len);
+        st->undo_raw[old_len] = '\0';
+        st->undo_pos = ws;
+        st->undo_new_len = rep_len + add_delim;
+        st->undo_delim = trailing;
+        st->undo_valid = true;
+    } else {
+        st->undo_valid = false;
+    }
+
+    if (ws + rep_len + add_delim >= TEXT_MAX) {
+        st->text_len = 0;
+        ws = 0;
+    }
+    memcpy(st->text + ws, replacement, rep_len);
+    st->text_len = ws + rep_len;
+    if (trailing) {
+        st->text[st->text_len++] = trailing;
+    }
+    st->text[st->text_len] = '\0';
+    st->text_gen++;
+    st->last_type_us = now_us;
+    refresh_autocorrect(st);
+}
+
+static void push_chat_message(x4_kb_state_t *st, const char *msg)
+{
+    /* Trim leading/trailing spaces */
+    while (*msg == ' ') ++msg;
+    size_t len = strlen(msg);
+    while (len > 0 && msg[len - 1] == ' ') --len;
+    if (len == 0) return;
+
+    if (st->chat_count >= CHAT_MAX) {
+        memmove(&st->chat[0], &st->chat[1], sizeof(chat_msg_t) * (CHAT_MAX - 1));
+        st->chat_count = CHAT_MAX - 1;
+    }
+    chat_msg_t *slot = &st->chat[st->chat_count++];
+    if (len >= CHAT_MSG_MAX) len = CHAT_MSG_MAX - 1;
+    memcpy(slot->text, msg, len);
+    slot->text[len] = '\0';
+    slot->outgoing = st->next_outgoing;
+    st->next_outgoing = !st->next_outgoing; /* Alternate right / left each message! */
+    st->dirty_chat = true;
+}
+
+static void send_current_message(x4_kb_state_t *st, int64_t now_us)
+{
+    if (st->text_len == 0) return;
+    /* Auto-apply pending autocorrect on final word before sending (exact iPhone behavior). */
+    if (st->ac.has_word && st->ac.auto_apply && st->ac.best[0]) {
+        replace_current_word(st, st->ac.best, 0, false, now_us);
+    }
+    push_chat_message(st, st->text);
+    st->text_len = 0;
+    st->text[0] = '\0';
+    st->text_gen++;
+    st->undo_valid = false;
+    st->shift_once = true; /* Auto-capitalize start of next message */
+    st->last_type_us = now_us;
+    refresh_autocorrect(st);
+}
+
+static bool is_word_boundary_punct(char ch)
+{
+    return ch == ' ' || ch == '.' || ch == ',' || ch == '!' || ch == '?' || ch == ';' || ch == ':';
+}
 
 static void append_char(x4_kb_state_t *st, char ch, int64_t now_us)
 {
     if (ch == '\b') {
+        /* iOS undo-autocorrect on immediate backspace after corrected space! */
+        if (st->undo_valid && st->text_len == st->undo_pos + st->undo_new_len) {
+            size_t raw_len = strlen(st->undo_raw);
+            memcpy(st->text + st->undo_pos, st->undo_raw, raw_len);
+            st->text_len = st->undo_pos + raw_len;
+            st->text[st->text_len] = '\0';
+            st->undo_valid = false;
+            st->text_gen++;
+            st->last_type_us = now_us;
+            refresh_autocorrect(st);
+            return;
+        }
+        st->undo_valid = false;
         if (st->text_len > 0) {
             st->text[--st->text_len] = '\0';
             st->text_gen++;
         }
-    } else if (ch == '\r' || ch == '\n') {
-        st->text_len = 0;
-        st->text[0] = '\0';
-        st->text_gen++;
-    } else if (ch >= 32 && ch <= 126) {
+        if (st->text_len == 0) st->shift_once = true;
+        st->last_type_us = now_us;
+        refresh_autocorrect(st);
+        return;
+    }
+
+    if (ch == '\r' || ch == '\n') {
+        send_current_message(st, now_us);
+        return;
+    }
+
+    if (is_word_boundary_punct(ch)) {
+        /* Double-space -> ". " shortcut (classic iOS!) */
+        if (ch == ' ' && st->text_len >= 2 && st->text[st->text_len - 1] == ' ' &&
+            st->text[st->text_len - 2] != ' ' && st->text[st->text_len - 2] != '.') {
+            st->text[st->text_len - 1] = '.';
+            if (st->text_len < TEXT_MAX) {
+                st->text[st->text_len++] = ' ';
+                st->text[st->text_len] = '\0';
+            }
+            st->undo_valid = false;
+            st->shift_once = true;
+            st->text_gen++;
+            st->last_type_us = now_us;
+            refresh_autocorrect(st);
+            return;
+        }
+        /* Auto-apply autocorrect if center suggestion is active! */
+        if (st->ac.has_word && st->ac.auto_apply && st->ac.best[0]) {
+            replace_current_word(st, st->ac.best, ch, true, now_us);
+            if (ch == '.' || ch == '!' || ch == '?') st->shift_once = true;
+            return;
+        }
+    }
+
+    st->undo_valid = false;
+    if (ch >= 32 && ch <= 126) {
         if (st->text_len >= TEXT_MAX) {
             memmove(st->text, st->text + 32, st->text_len - 32);
             st->text_len -= 32;
@@ -745,8 +1049,13 @@ static void append_char(x4_kb_state_t *st, char ch, int64_t now_us)
         st->text[st->text_len++] = ch;
         st->text[st->text_len] = '\0';
         st->text_gen++;
+        if (ch == ' ' && st->text_len >= 2) {
+            char prev = st->text[st->text_len - 2];
+            if (prev == '.' || prev == '!' || prev == '?') st->shift_once = true;
+        }
     }
     st->last_type_us = now_us;
+    refresh_autocorrect(st);
 }
 
 static kb_popup_t *spawn_popup(x4_kb_state_t *st, uint8_t page, uint8_t key_idx, char glyph,
@@ -818,30 +1127,47 @@ static bool has_active_animations(const x4_kb_state_t *st, int64_t now_us)
     return false;
 }
 
-/* Hit-test touch point (local bottom-half x, ly) to nearest key in row so gap taps never miss. */
-static int hit_test_key(const kb_key_t *keys, unsigned nkeys, int x, int ly)
+/* Forgiving iPhone-style spatial hit-testing:
+ * 1) Applies natural upward thumb-centroid bias (-5 px).
+ * 2) Zero dead zones anywhere in the keyboard tray (gaps/edges smoothly pick nearest key).
+ * 3) Dynamic iOS hitbox expansion: slightly favors letter keys that continue real dictionary words! */
+static int hit_test_key(const kb_key_t *keys, unsigned nkeys, int x, int ly,
+                        const uint8_t next_bonus[26], bool use_dynamic_bias)
 {
-    if (ly < TRAY_Y0) return -1;
-    /* Direct bounding-box hit first (with 3px padding). */
-    for (unsigned i = 0; i < nkeys; ++i) {
-        const kb_key_t *k = &keys[i];
-        if (x >= k->x - 3 && x < k->x + k->w + 3 && ly >= k->y - 6 && ly < k->y + k->h + 6) {
-            return (int)i;
-        }
-    }
-    /* Otherwise snap to closest key horizontally in the matching row band. */
+    if (ly < TRAY_Y0 - 4) return -1;
+    int eff_y = ly + TOUCH_Y_BIAS;
+    if (eff_y < ROW0_Y) eff_y = ROW0_Y;
+
     int best = -1;
-    int best_d = 9999;
+    int best_score = 100000000;
+
     for (unsigned i = 0; i < nkeys; ++i) {
         const kb_key_t *k = &keys[i];
-        int dy = ly - (k->y + k->h / 2);
-        if (dy < 0) dy = -dy;
-        if (dy > ROW_PITCH / 2) continue;
+        /* Distance from (x, eff_y) to key rectangle (0 if directly inside key!). */
+        int rx = x < k->x ? (k->x - x) : (x >= k->x + k->w ? (x - (k->x + k->w - 1)) : 0);
+        int ry = eff_y < k->y ? (k->y - eff_y) : (eff_y >= k->y + k->h ? (eff_y - (k->y + k->h - 1)) : 0);
+
+        /* Also measure distance to key center for soft boundary arbitration on letter keys. */
         int cx = k->x + k->w / 2;
-        int dx = x - cx;
-        if (dx < 0) dx = -dx;
-        if (dx < best_d) {
-            best_d = dx;
+        int cy = k->y + k->h / 2;
+        int dcx = x - cx;
+        int dcy = eff_y - cy;
+
+        /* Primary term: squared distance outside keycap (heavily favors keys you actually touched)
+         * + small center tie-breaker (makes gaps split cleanly and lets dynamic bias arbitrate edges). */
+        int score = (rx * rx + ry * ry * 2) * 16 + (dcx * dcx + dcy * dcy);
+
+        /* Dynamic iOS hitbox expansion only for letter keys when finger is near boundary (not center). */
+        if (use_dynamic_bias && k->kind == KEY_CHAR && next_bonus) {
+            char lo = (k->ch >= 'A' && k->ch <= 'Z') ? (char)(k->ch + 32) : k->ch;
+            if (lo >= 'a' && lo <= 'z') {
+                uint8_t b = next_bonus[lo - 'a'];
+                /* Expands likely next-letter hitbox by ~6px into neighboring key borders. */
+                score -= (int)b * 45;
+            }
+        }
+        if (score < best_score) {
+            best_score = score;
             best = (int)i;
         }
     }
@@ -852,7 +1178,6 @@ static int hit_test_key(const kb_key_t *keys, unsigned nkeys, int x, int ly)
 
 static const char *TAG = "x4_kb";
 
-/* Lock-free ring buffer for USB-Serial/JTAG + physical button events. */
 typedef struct {
     uint8_t type;
     uint8_t code;
@@ -897,6 +1222,14 @@ static int find_char_key(uint8_t page, bool upper, char ch, kb_key_t *keys_out, 
     return -1;
 }
 
+static void reset_chat_seed(x4_kb_state_t *st)
+{
+    st->chat_count = 0;
+    st->next_outgoing = false;
+    push_chat_message(st, "Tap below to type! Press send to chat.");
+    /* next_outgoing is now true, so Eric's first sent message lands on the RIGHT! */
+}
+
 static void handle_control(x4_kb_state_t *st, uint8_t ctl, int64_t now_us)
 {
     switch (ctl) {
@@ -929,9 +1262,17 @@ static void handle_control(x4_kb_state_t *st, uint8_t ctl, int64_t now_us)
         st->auto_page = false;
         break;
     case X4_KB_CTL_CLEAR:
-        st->text_len = 0;
-        st->text[0] = '\0';
-        st->text_gen++;
+        if (st->text_len > 0) {
+            st->text_len = 0;
+            st->text[0] = '\0';
+            st->text_gen++;
+            st->undo_valid = false;
+            st->shift_once = true;
+            refresh_autocorrect(st);
+        } else {
+            /* Second tap of Clear resets chat history cleanly */
+            reset_chat_seed(st);
+        }
         st->last_type_us = now_us;
         break;
     case X4_KB_CTL_CLEAN:
@@ -958,13 +1299,13 @@ static void handle_serial_event(x4_kb_state_t *st, const kb_evt_t *ev, int64_t n
     bool down = (ev->type == X4_KB_EVT_KEY_DOWN);
     uint8_t c = ev->code;
 
-    if (c == 0x0E) { /* Shift */
+    if (c == 0x0E) {
         st->shift_held = down;
         st->mod_held[KEY_SHIFT] = down;
         if (down) st->mod_flash_until[KEY_SHIFT] = now_us + MOD_FLASH_US;
         return;
     }
-    if (c == 0x0F && down) { /* Caps Lock */
+    if (c == 0x0F && down) {
         st->caps_lock = !st->caps_lock;
         st->mod_flash_until[KEY_SHIFT] = now_us + MOD_FLASH_US;
         return;
@@ -1024,6 +1365,26 @@ static void handle_serial_event(x4_kb_state_t *st, const kb_evt_t *ev, int64_t n
         } else if (idx >= 0) {
             release_key_popup(st, target_page, (uint8_t)idx, now_us);
         }
+    }
+}
+
+static void handle_quicktype_tap(x4_kb_state_t *st, int slot_idx, int64_t now_us)
+{
+    const char *word = NULL;
+    if (st->ac.has_word && st->ac.raw[0]) {
+        if (slot_idx == 0) word = st->ac.raw;
+        else if (slot_idx == 1) word = st->ac.best[0] ? st->ac.best : st->ac.raw;
+        else if (slot_idx == 2) word = st->ac.alt[0] ? st->ac.alt : NULL;
+    } else {
+        static const char *const starters[3] = {"I", "The", "Hey"};
+        if (slot_idx >= 0 && slot_idx < 3) word = starters[slot_idx];
+    }
+    if (!word || !word[0]) return;
+    replace_current_word(st, word, ' ', false, now_us);
+    st->shift_once = false;
+    if (st->page != 0) {
+        st->page = 0;
+        st->auto_page = false;
     }
 }
 
@@ -1104,14 +1465,12 @@ static void begin_touch_key(x4_kb_state_t *st, int key_idx, int64_t now_us)
 
 static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64_t now_us)
 {
-    /* Capacitive home icon below glass acts as quick Clean Refresh. */
     static bool prev_home = false;
     if (tf->home_pressed && !prev_home) {
         st->dirty_clean = true;
     }
     prev_home = tf->home_pressed;
 
-    /* No fingers touching -> release active key cleanly! */
     if (tf->count == 0) {
         if (st->touch_active) {
             if (st->touch_key_idx >= 0) {
@@ -1124,8 +1483,8 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
         return;
     }
 
-    /* Multi-touch rollover: if a NEW finger (different track_id) landed while another finger
-     * is still down, immediately commit the old finger's key and switch tracking to the new finger! */
+    /* Multi-touch two-thumb rollover: if a second finger lands while thumb #1 is still down,
+     * immediately commit thumb #1's key and track thumb #2! */
     const gt911_point_t *pt = &tf->pts[0];
     bool is_new_finger = !st->touch_active;
     if (st->touch_active) {
@@ -1136,7 +1495,6 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
             else if (tf->pts[i].y >= BOT_Y0) newer = &tf->pts[i];
         }
         if (newer) {
-            /* Two-thumb rollover! Commit old key immediately and begin new key! */
             if (st->touch_key_idx >= 0) {
                 commit_touch_key(st, st->touch_key_idx, now_us);
             }
@@ -1157,7 +1515,6 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
     int tx = (int)pt->x;
     int ty = (int)pt->y;
     if (ty < BOT_Y0) {
-        /* Touch in untouched static top half -> ignore gracefully. */
         if (is_new_finger) {
             st->touch_active = true;
             st->touch_id = pt->id;
@@ -1173,29 +1530,42 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
         st->touch_key_idx = -1;
         st->bksp_next_us = 0;
 
-        /* Check top toolbar buttons ([Clean], [Clear], [Profile]) */
-        if (ly < TOOLBAR_H + 4) {
+        /* 1) Top control pills ([Clean], [Clear], [Profile]) */
+        if (ly < TOOLBAR_H) {
             for (int i = 0; i < 3; ++i) {
                 const tool_btn_t *b = &s_tool_btns[i];
-                if (tx >= b->x - 4 && tx <= b->x + b->w + 4 && ly >= b->y - 4 && ly <= b->y + b->h + 6) {
+                if (tx >= b->x - 6 && tx <= b->x + b->w + 6 && ly >= 0 && ly <= TOOLBAR_H + 2) {
                     handle_control(st, b->ctl, now_us);
                     return;
                 }
             }
             return;
         }
-        /* Check Send circle button inside composer pill */
-        int sdx = tx - SEND_CX;
-        int sdy = ly - SEND_CY;
-        if (sdx * sdx + sdy * sdy <= (SEND_R + 10) * (SEND_R + 10)) {
-            append_char(st, '\r', now_us);
+
+        /* 2) Generous circular Send button hitbox inside composer pill */
+        if (ly < QT_Y0) {
+            int sdx = tx - SEND_CX;
+            int sdy = ly - SEND_CY;
+            if (sdx * sdx + sdy * sdy <= (SEND_R + 16) * (SEND_R + 16)) {
+                send_current_message(st, now_us);
+            }
             return;
         }
-        /* Key hit test */
+
+        /* 3) 3-slot iOS QuickType suggestion strip */
+        if (ly >= QT_Y0 && ly < TRAY_Y0 - 2) {
+            int slot_idx = tx / QT_SLOT_W;
+            if (slot_idx < 0) slot_idx = 0;
+            if (slot_idx > 2) slot_idx = 2;
+            handle_quicktype_tap(st, slot_idx, now_us);
+            return;
+        }
+
+        /* 4) Forgiving key hit test with dynamic dictionary bias */
         bool upper = (st->page == 0) && (st->shift_held || st->shift_once || st->caps_lock);
         kb_key_t keys[36];
         unsigned nkeys = build_page_keys(st->page, upper, keys);
-        int idx = hit_test_key(keys, nkeys, tx, ly);
+        int idx = hit_test_key(keys, nkeys, tx, ly, st->next_bonus, st->page == 0);
         if (idx >= 0) {
             st->touch_key_idx = idx;
             begin_touch_key(st, idx, now_us);
@@ -1203,13 +1573,13 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
         return;
     }
 
-    /* Finger dragged while held: smoothly slide popup between character keys! */
+    /* Finger dragged while held: smoothly slide popup across character keys (no dynamic bias on drag). */
     if (st->touch_key_idx >= 0) {
         bool upper = (st->page == 0) && (st->shift_held || st->shift_once || st->caps_lock);
         kb_key_t keys[36];
         unsigned nkeys = build_page_keys(st->page, upper, keys);
         if ((unsigned)st->touch_key_idx < nkeys && keys[st->touch_key_idx].kind == KEY_CHAR) {
-            int idx = hit_test_key(keys, nkeys, tx, ly);
+            int idx = hit_test_key(keys, nkeys, tx, ly, NULL, false);
             if (idx >= 0 && idx != st->touch_key_idx && keys[idx].kind == KEY_CHAR) {
                 release_key_popup(st, st->page, (uint8_t)st->touch_key_idx, now_us);
                 st->touch_key_idx = idx;
@@ -1220,14 +1590,13 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
     }
 }
 
-/* Diff current vs previous 480x400 2bpp frame to get exact dirty bounding box! */
 static bool diff_bottom_fb(const uint8_t *cur, const uint8_t *prev,
                            int *out_x0, int *out_ly0, int *out_x1, int *out_ly1)
 {
     int x0 = FB_W, x1 = -1, y0 = FB_H, y1 = -1;
     const uint32_t *c32 = (const uint32_t *)cur;
     const uint32_t *p32 = (const uint32_t *)prev;
-    const int words_per_row = FB_STRIDE / 4; /* 120 / 4 = 30 uint32 words = 480 px */
+    const int words_per_row = FB_STRIDE / 4;
 
     for (int y = 0; y < FB_H; ++y) {
         const uint32_t *cr = c32 + y * words_per_row;
@@ -1253,32 +1622,36 @@ static bool diff_bottom_fb(const uint8_t *cur, const uint8_t *prev,
 
 void x4_keyboard_run(void)
 {
-    /* Put hot 48KB buffers in internal DRAM (fall back to PSRAM if needed). */
-    uint8_t *top_fb  = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    uint8_t *cur_fb  = heap_caps_malloc(FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    uint8_t *prev_fb = heap_caps_malloc(FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    s_base_fb        = heap_caps_malloc(FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!cur_fb)  cur_fb  = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!prev_fb) prev_fb = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *top_fb      = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *prev_top_fb = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *cur_fb      = heap_caps_malloc(FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint8_t *prev_fb     = heap_caps_malloc(FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_base_fb            = heap_caps_malloc(FB_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!cur_fb)    cur_fb    = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!prev_fb)   prev_fb   = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_base_fb) s_base_fb = heap_caps_malloc(FB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!top_fb || !cur_fb || !prev_fb || !s_base_fb) {
+    if (!top_fb || !prev_top_fb || !cur_fb || !prev_fb || !s_base_fb) {
         ESP_LOGE(TAG, "Framebuffer alloc failed");
         return;
     }
 
     x4_kb_state_t st;
     memset(&st, 0, sizeof(st));
-    st.shift_once = true; /* Authentic iOS auto-capitalize on empty field */
+    st.shift_once = true;
     st.touch_key_idx = -1;
     st.last_type_us = esp_timer_get_time();
     snprintf(st.profile_label, sizeof(st.profile_label), "%s",
              uc8279_fast_profile_name(uc8279_fast_get_profile()));
+    reset_chat_seed(&st);
+    st.dirty_chat = false;
+    refresh_autocorrect(&st);
 
-    render_static_top_half(top_fb);
+    render_chat_top_half(top_fb, &st);
+    memcpy(prev_top_fb, top_fb, FB_BYTES);
     render_bottom_frame(cur_fb, &st, st.last_type_us);
     memcpy(prev_fb, cur_fb, FB_BYTES);
 
-    ESP_LOGI(TAG, "X4_KB_START,bottom_window,480x400,y0,%d", BOT_Y0);
+    ESP_LOGI(TAG, "X4_KB_START,bottom_window,480x400,y0,%d,dict_words,%u", BOT_Y0, (unsigned)sizeof(ios_dict_tier));
     (void)uc8279_fast_full_clean(top_fb, cur_fb);
 
     int64_t last_activity_us = esp_timer_get_time();
@@ -1287,7 +1660,7 @@ void x4_keyboard_run(void)
     uint32_t ema_scan_us = 0;
     uint32_t scan_count = 0;
     uint16_t live_fps_tenths = 0;
-    bool ui_dirty_from_input = true; /* true when a real UI/typing scan ran (prevents FPS self-loop) */
+    bool ui_dirty_from_input = true;
 
     for (;;) {
         int64_t now_us = esp_timer_get_time();
@@ -1295,9 +1668,6 @@ void x4_keyboard_run(void)
         /* 1) Drain GT911 touchscreen frames */
         gt911_frame_t tf;
         while (gt911_touch_poll(&tf)) {
-            if (tf.count > 0) {
-                ESP_LOGI(TAG, "X4_TOUCH,cnt,%u,x,%u,y,%u", tf.count, tf.pts[0].x, tf.pts[0].y);
-            }
             handle_touch_frame(&st, &tf, now_us);
             last_activity_us = now_us;
             ui_dirty_from_input = true;
@@ -1322,7 +1692,10 @@ void x4_keyboard_run(void)
         /* 4) Explicit full clean refresh if requested */
         if (st.dirty_clean) {
             st.dirty_clean = false;
+            st.dirty_chat = false;
             expire_popups(&st, now_us);
+            render_chat_top_half(top_fb, &st);
+            memcpy(prev_top_fb, top_fb, FB_BYTES);
             render_bottom_frame(cur_fb, &st, now_us);
             memcpy(prev_fb, cur_fb, FB_BYTES);
             (void)uc8279_fast_full_clean(top_fb, cur_fb);
@@ -1330,10 +1703,17 @@ void x4_keyboard_run(void)
             continue;
         }
 
-        /* 5) Update animations and render latest bottom-half 480x400 frame */
+        /* 5) Update top chat thread ONLY when a message was sent or chat was cleared! */
+        if (st.dirty_chat) {
+            st.dirty_chat = false;
+            render_chat_top_half(top_fb, &st);
+            (void)uc8279_fast_update_top_chat(prev_top_fb, top_fb);
+            memcpy(prev_top_fb, top_fb, FB_BYTES);
+            last_activity_us = esp_timer_get_time();
+        }
+
+        /* 6) Render bottom-half 480x400 frame */
         expire_popups(&st, now_us);
-        /* Only refresh the on-screen FPS readout every 300 ms when real scans happened,
-         * so the FPS label never triggers an infinite redraw loop or stretches small key windows! */
         if (ui_dirty_from_input && live_fps_tenths > 0 && !has_active_animations(&st, now_us) &&
             !uc8279_fast_has_work() && (now_us - last_fps_ui_us) >= 300000LL) {
             if (st.fps_tenths != live_fps_tenths) {
@@ -1351,13 +1731,12 @@ void x4_keyboard_run(void)
             last_activity_us = now_us;
         }
 
-        /* 6) Drive one fast partial scan strictly within the bottom 480x400 region */
+        /* 7) Drive one fast partial scan strictly within the bottom 480x400 region */
         if (uc8279_fast_has_work()) {
             uc8279_scan_stats_t stats;
             esp_err_t err = uc8279_fast_step(&stats);
             if (err == ESP_OK && stats.scanned && stats.total_us > 0) {
                 scan_count++;
-                /* Only fold real typing/animation scans (not tiny FPS-only scans) into FPS EMA. */
                 if (ui_dirty_from_input || stats.active_pixels > 400) {
                     if (ema_scan_us == 0) ema_scan_us = stats.total_us;
                     else ema_scan_us = (ema_scan_us * 3u + stats.total_us) / 4u;
@@ -1367,7 +1746,7 @@ void x4_keyboard_run(void)
                 }
                 last_activity_us = esp_timer_get_time();
 
-                if (scan_count <= 10 || (last_activity_us - last_fps_log_us) >= 500000LL) {
+                if (scan_count <= 8 || (last_activity_us - last_fps_log_us) >= 600000LL) {
                     ESP_LOGI(TAG, "X4_SCAN,#%lu,win,%ux%u,px,%lu,up_us,%lu,busy_us,%lu,tot_us,%lu,fps,%u.%u",
                              (unsigned long)scan_count, stats.win_w, stats.win_h,
                              (unsigned long)stats.active_pixels,
@@ -1380,7 +1759,6 @@ void x4_keyboard_run(void)
             }
             taskYIELD();
         } else {
-            /* Nothing to scan right now -> power off UC8279 analog rails after idle timeout! */
             if (!has_active_animations(&st, now_us) && (now_us - last_activity_us) > IDLE_POWER_OFF_US) {
                 (void)uc8279_fast_power_off();
             }
@@ -1391,33 +1769,36 @@ void x4_keyboard_run(void)
 
 #else /* HOST_PREVIEW */
 
-/* Compile on macOS to visually inspect the full 480x800 (top static + bottom 480x400) layout:
- * cc -O2 -DHOST_PREVIEW -Imain main/ios_keyboard_x4pro.c -lm -o /tmp/x4_prev && /tmp/x4_prev /tmp/x4_prev.pgm */
 int main(int argc, char **argv)
 {
-    const char *out_path = (argc > 1) ? argv[1] : "/tmp/x4pro_preview.pgm";
+    const char *out_path = (argc > 1) ? argv[1] : "/tmp/x4pro_preview_v2.pgm";
     uint8_t *top_fb = calloc(1, FB_BYTES);
     uint8_t *bot_fb = calloc(1, FB_BYTES);
     s_base_fb = calloc(1, FB_BYTES);
 
     x4_kb_state_t st;
     memset(&st, 0, sizeof(st));
-    snprintf(st.text, sizeof(st.text), "Hello Pebble");
-    st.text_len = strlen(st.text);
-    st.fps_tenths = 248;
-    snprintf(st.profile_label, sizeof(st.profile_label), "2F-4G");
-    st.last_type_us = 1000000;
-    /* Show enlarged teardrop popup on 'g' (row 1, idx 14) and 'q' (row 0, idx 0) */
-    spawn_popup(&st, 0, 14, 'g', true, 1000000);
-    spawn_popup(&st, 0, 0, 'q', true, 1000000);
+    st.next_outgoing = false;
+    push_chat_message(&st, "Tap below to type! Press send to chat.");
+    push_chat_message(&st, "Hey! Typing on e-ink feels way smoother now");
+    push_chat_message(&st, "And the chat alternates sides automatically!");
+    push_chat_message(&st, "Autocorrect works too");
 
-    render_static_top_half(top_fb);
+    snprintf(st.text, sizeof(st.text), "This keybaord");
+    st.text_len = strlen(st.text);
+    refresh_autocorrect(&st);
+    st.fps_tenths = 185;
+    snprintf(st.profile_label, sizeof(st.profile_label), "CLEAN");
+    st.last_type_us = 1000000;
+    spawn_popup(&st, 0, 14, 'g', true, 1000000);
+
+    render_chat_top_half(top_fb, &st);
     render_bottom_frame(bot_fb, &st, 1200000);
 
     FILE *f = fopen(out_path, "wb");
     if (!f) return 1;
     fprintf(f, "P5\n%d %d\n255\n", FB_W, SCREEN_H);
-    static const uint8_t lut[4] = {248, 206, 136, 18};
+    static const uint8_t lut[4] = {248, 214, 142, 18};
     for (int y = 0; y < FB_H; ++y) {
         for (int x = 0; x < FB_W; ++x) fputc(lut[get_px(top_fb, x, y)], f);
     }

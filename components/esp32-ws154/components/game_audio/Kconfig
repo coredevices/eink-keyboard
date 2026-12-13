@@ -1,0 +1,12 @@
+menu "Game audio"
+
+config GAME_AUDIO_I2S_LOCK_SWAP
+    bool "Let DFS go below 80 MHz while crystal-clocked I2S plays"
+    depends on PM_ENABLE
+    default y
+    help
+        Replaces the I2S driver's APB_FREQ_MAX lock with a no-light-sleep lock on
+        crystal-clocked channels. Uses the private i2s_private.h, checked for ESP-IDF
+        6.1.x only. Builds without Kconfig may define this to 1 themselves.
+
+endmenu

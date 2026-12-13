@@ -1,0 +1,7 @@
+version: "0.1.0"
+description: ES8311 I2S game audio output with DFS-aware clocking for the Waveshare ESP32-S3-ePaper-1.54 V2
+license: MIT
+dependencies:
+  idf: ">=5.5"
+  ws154_pins:
+    path: ../ws154_pins

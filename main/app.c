@@ -1,0 +1,111 @@
+#include "clock.h"
+#include "ws154_pins.h"
+#include "controller.h"
+#include "display_config.h"
+#include "display_preset.h"
+#include "game_audio.h"
+#include "game_session.h"
+#include "gb_emulator.h"
+#include "gray_settings_ui.h"
+#include "input.h"
+#include "ios_keyboard.h"
+#include "menu.h"
+#include "power.h"
+#include "screen.h"
+#include "settings_ui.h"
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "player";
+
+static void run_player(void)
+{
+    esp_err_t error = power_enable_battery();
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(WS154_EPD_PWR);
+    rtc_gpio_deinit(WS154_BTN_BOOT);
+    const gpio_config_t boot = {.pin_bit_mask = 1ULL << WS154_BTN_BOOT,
+        .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
+    if (!error) error = gpio_config(&boot);
+    /* Consume the wake press so it cannot select an item on the startup menu. */
+    while (!error && gpio_get_level(WS154_BTN_BOOT) == 0) vTaskDelay(pdMS_TO_TICKS(20));
+    if (error == ESP_OK) error = input_start_hardware_watch();
+    nvs_handle_t settings;
+    if (error == ESP_OK) error = nvs_flash_init(); /* Never erase user NVS on an init error. */
+    if (error == ESP_OK) error = nvs_open("gamepad", NVS_READWRITE, &settings);
+    if (error != ESP_OK) { screen_message("STARTUP ERROR", "RESET TO RETRY", "CHECK USB LOG", ""); return; }
+    input_load_mapping(settings);
+    controller_load(settings);
+    if (gpio_get_level(WS154_BTN_PWR)==0) controller_request_console();
+    settings_ui_init(settings);
+    (void)display_preset_load_active();
+    settings_ui_load_display();
+    gray_settings_ui_load();
+    settings_ui_load_toggles();
+    const bool sound_enabled = settings_ui_sound_enabled();
+    /* Before audio: both use I2C port 0. Clock cartridges follow this time across power-off. */
+    clock_init();
+    gb_emulator_set_clock(clock_now);
+    esp_err_t audio_error = game_audio_init(GB_AUDIO_SAMPLE_RATE);
+    game_audio_set_enabled(sound_enabled);
+    ESP_LOGI(TAG, "PLAYER_SOUND,enabled,%u", sound_enabled);
+    if (audio_error) ESP_LOGW(TAG, "AUDIO_UNAVAILABLE,error,%d", audio_error);
+    /* Transport and emulator task need internal RAM; the first screen gives the grayscale planner
+     * whatever is left, so it comes after them. */
+    error = controller_start();
+    if (error) ESP_LOGE(TAG, "PLAYER_CONTROLLER_START_FAILED,error,%s", esp_err_to_name(error));
+    if (error || !game_session_start()) {
+        screen_message("STARTUP ERROR", "CANNOT START PLAYER", "CHECK USB LOG", "RESET TO RETRY"); return;
+    }
+    if (!screen_message("ON", "IPHONE KEYBOARD", "200X200 30FPS GRAY", "TYPE ON COMPUTER")) return;
+    input_wait_release();
+    display_config_t cfg = display_config_get();
+    cfg.mode = DISPLAY_GRAYSCALE;
+    cfg.show_fps = true;
+    cfg.border = BORDER_BLACK_LOGO;
+    display_config_set(&cfg);
+    /* Auto-launch native 200x200 iPhone keyboard typing demo on boot. */
+    if (!screen_failed() && screen_close()) {
+        input_wait_release(); input_clear_events();
+        ios_keyboard_run();
+    }
+    unsigned selected = 0;
+    while (!screen_failed()) {
+        const char *items[] = {"IPHONE KEYBOARD", "PLAY BIG2SMALL", "SETTINGS", "POWER OFF"};
+        int choice = menu_choose("HOME", "USE WEB CONTROLLER OR BOOT/PWR", items, 4, &selected, NULL);
+        if (choice == -2) break;
+        if (choice == 0) {
+            if (!screen_close()) break;
+            input_wait_release(); input_clear_events();
+            ios_keyboard_run();
+            selected = 0;
+        } else if (choice == 1) {
+            if (game_session_load_demo() && !screen_failed() && screen_close()) {
+                input_wait_release(); input_clear_events();
+                (void)game_session_play();
+                selected = 0;
+            }
+        } else if (choice == 2) settings_ui_open();
+        else if (choice == 3) power_off();
+    }
+    ESP_LOGE(TAG, "Player stopped; panel off. Reset required.");
+}
+
+void app_main(void)
+{
+    esp_reset_reason_t reason = esp_reset_reason();
+    /* A crash/watchdog must not create an unattended refresh/reboot loop. */
+    if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+        reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
+        reason == ESP_RST_BROWNOUT) {
+        ESP_LOGE("inkboy", "Reset reason %d: refusing automatic start after a crash; power-cycle to retry", reason);
+        return;
+    }
+    run_player();
+}

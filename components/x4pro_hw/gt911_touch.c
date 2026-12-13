@@ -118,8 +118,15 @@ esp_err_t gt911_touch_init(void)
         return err;
     }
 
-    /* Clear any stale ready bit so first touch reads cleanly. */
+    /* Clear any stale ready bit so first touch reads cleanly, and log controller config. */
     (void)gt911_write_u8(GT911_REG_STATUS, 0);
+    uint8_t cfg[7] = {0};
+    if (gt911_read_reg(0x8047, cfg, sizeof(cfg)) == ESP_OK) {
+        uint16_t max_x = (uint16_t)(cfg[1] | ((uint16_t)cfg[2] << 8));
+        uint16_t max_y = (uint16_t)(cfg[3] | ((uint16_t)cfg[4] << 8));
+        ESP_LOGI(TAG, "GT911_CFG,ver,0x%02x,max_x,%u,max_y,%u,touches,%u,sw1,0x%02x",
+                 cfg[0], max_x, max_y, cfg[5] & 0x0Fu, cfg[6]);
+    }
     s_ready = true;
     ESP_LOGI(TAG, "GT911_INIT,ok,addr,0x%02x,id,%s", found_addr, id);
     return ESP_OK;

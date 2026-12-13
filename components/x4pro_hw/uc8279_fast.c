@@ -114,12 +114,12 @@ static uint8_t *s_px_state;    /* 480x400 1B/px, 192,000 bytes */
 static uint8_t *s_old_plane;   /* DMA buffer up to 24,000 bytes */
 static uint8_t *s_new_plane;   /* DMA buffer up to 24,000 bytes */
 
-/* Active/dirty bounding box in local bottom-half coordinates (x: 0..479, ly: 0..399). */
+/* Active/dirty bounding box in controller gate/column space for bottom half (cy=479-x, ly=y-400). */
 static bool s_has_active;
-static int s_act_x0, s_act_x1, s_act_ly0, s_act_ly1;
+static int s_act_cy0, s_act_cy1, s_act_ly0, s_act_ly1;
 /* Previous scan's driven controller window (so newly settled pixels get cleared to OLD=0,NEW=0). */
 static bool s_prev_dirty;
-static int s_prev_x0, s_prev_x1;
+static int s_prev_cy0, s_prev_cy1;
 static uint16_t s_prev_cxb0, s_prev_cxb1;
 
 static void IRAM_ATTR busy_isr(void *arg)
@@ -254,6 +254,9 @@ static inline uint8_t read_2bpp(const uint8_t *fb, int x, int y)
 }
 
 /* Pack full 480x800 B/W plane (600 gates x 100 bytes; gates 0..119 off-glass white).
+ * Xteink X4 Pro is mounted with rotation=270 (quarter=true, flip=true):
+ *   controller column cx = y (0..399 = top half, 400..799 = bottom half, MSB first)
+ *   controller gate   cy = 479 - x (0..479, hardware gate = cy + 120)
  * Top half (y=0..399): shade>=2 -> black (0), else white (1).
  * Bottom half (y=400..799): shade==3 -> black (0), else white (1), so gray shades settle smoothly
  * right after the clean OTP refresh. */
@@ -262,7 +265,7 @@ static esp_err_t uc_write_full_plane(uint8_t cmd, const uint8_t *top_fb, const u
     esp_err_t err = spi_send_bytes(false, &cmd, 1);
     if (err != ESP_OK) return err;
 
-    /* Reuse s_old_plane (24 KB) as staging strip: 240 gates * 100 bytes = 24,000 bytes! */
+    /* Reuse s_old_plane (24 KB) as staging strip: 240 gates * 100 bytes = 24,000 bytes. */
     const unsigned strip_gates = 240;
 
     /* Gates 0..119 precede the active glass: keep white (0xFF). */
@@ -270,34 +273,33 @@ static esp_err_t uc_write_full_plane(uint8_t cmd, const uint8_t *top_fb, const u
     err = spi_send_bytes(true, s_old_plane, UC_GATE_OFFSET * UC_FULL_ROW_B);
     if (err != ESP_OK) return err;
 
-    /* Active glass gates 0..479 (portrait x = 0..479). */
+    /* Active glass gates cy = 0..479 -> portrait x = 479 - cy. */
     for (unsigned g0 = 0; g0 < X4_PANEL_W; g0 += strip_gates) {
         unsigned cnt = X4_PANEL_W - g0;
         if (cnt > strip_gates) cnt = strip_gates;
         for (unsigned i = 0; i < cnt; ++i) {
-            unsigned x = g0 + i;
+            unsigned cy = g0 + i;
+            unsigned x = (X4_PANEL_W - 1u) - cy;
             uint8_t *row = s_old_plane + i * UC_FULL_ROW_B;
-            /* cb = 0..49 -> cx = 0..399 -> portrait y = 799..400 (bottom half ly = 399..0). */
+            /* cb = 0..49 -> cx = 0..399 -> portrait top half ty = 0..399. */
             for (unsigned cb = 0; cb < 50; ++cb) {
                 uint8_t b = 0;
                 for (unsigned bit = 0; bit < 8; ++bit) {
-                    unsigned cx = cb * 8 + bit;
-                    unsigned ly = 399u - cx;
-                    uint8_t sh = bot_fb ? read_2bpp(bot_fb, (int)x, (int)ly) : 0;
-                    uint8_t is_white = (sh == 3u) ? 0u : 1u;
+                    unsigned ty = cb * 8 + bit;
+                    uint8_t sh = top_fb ? read_2bpp(top_fb, (int)x, (int)ty) : 0;
+                    uint8_t is_white = (sh >= 2u) ? 0u : 1u;
                     if (invert) is_white ^= 1u;
                     b = (uint8_t)((b << 1) | is_white);
                 }
                 row[cb] = b;
             }
-            /* cb = 50..99 -> cx = 400..799 -> portrait y = 399..0 (top half). */
+            /* cb = 50..99 -> cx = 400..799 -> portrait bottom half ly = 0..399. */
             for (unsigned cb = 50; cb < 100; ++cb) {
                 uint8_t b = 0;
                 for (unsigned bit = 0; bit < 8; ++bit) {
-                    unsigned cx = cb * 8 + bit;
-                    unsigned ty = 799u - cx; /* 399..0 */
-                    uint8_t sh = top_fb ? read_2bpp(top_fb, (int)x, (int)ty) : 0;
-                    uint8_t is_white = (sh >= 2u) ? 0u : 1u;
+                    unsigned ly = (cb - 50u) * 8 + bit;
+                    uint8_t sh = bot_fb ? read_2bpp(bot_fb, (int)x, (int)ly) : 0;
+                    uint8_t is_white = (sh == 3u) ? 0u : 1u;
                     if (invert) is_white ^= 1u;
                     b = (uint8_t)((b << 1) | is_white);
                 }
@@ -435,31 +437,32 @@ esp_err_t uc8279_fast_full_clean(const uint8_t *top_fb_2bpp, const uint8_t *bot_
         memset(s_target_fb, 0, X4_KB_FB_BYTES);
     }
     bool any_gray = false;
-    int gx0 = X4_KB_W, gx1 = -1, gy0 = X4_KB_H, gy1 = -1;
-    /* s_px_state is stored in controller scan order [x * X4_KB_H + cx] where cx = 399 - ly,
-     * so uc8279_fast_step() walks it 100% sequentially with zero PSRAM cache thrashing! */
-    for (int x = 0; x < X4_KB_W; ++x) {
-        uint8_t *st_col = s_px_state + x * X4_KB_H;
-        for (int cx = 0; cx < X4_KB_H; ++cx) {
-            int ly = 399 - cx;
+    int gcy0 = X4_KB_W, gcy1 = -1, gly0 = X4_KB_H, gly1 = -1;
+    /* s_px_state is stored in controller scan order [cy * X4_KB_H + ly] where
+     * cy = 479 - x and ly = y - 400 (controller column cx = 400 + ly),
+     * so uc8279_fast_step() walks it 100% sequentially! */
+    for (int cy = 0; cy < X4_KB_W; ++cy) {
+        int x = (X4_KB_W - 1) - cy;
+        uint8_t *st_col = s_px_state + cy * X4_KB_H;
+        for (int ly = 0; ly < X4_KB_H; ++ly) {
             uint8_t sh = read_2bpp(s_target_fb, x, ly);
             uint8_t cur = (sh == 3u) ? max_pos : 0u;
             bool act = (cur != p->target[sh]);
-            st_col[cx] = ST_PACK(cur, sh, 0, act);
+            st_col[ly] = ST_PACK(cur, sh, 0, act);
             if (act) {
                 any_gray = true;
-                if (x < gx0) gx0 = x;
-                if (x > gx1) gx1 = x;
-                if (ly < gy0) gy0 = ly;
-                if (ly > gy1) gy1 = ly;
+                if (cy < gcy0) gcy0 = cy;
+                if (cy > gcy1) gcy1 = cy;
+                if (ly < gly0) gly0 = ly;
+                if (ly > gly1) gly1 = ly;
             }
         }
     }
     s_has_active = any_gray;
-    s_act_x0 = gx0;
-    s_act_x1 = gx1;
-    s_act_ly0 = gy0;
-    s_act_ly1 = gy1;
+    s_act_cy0 = gcy0;
+    s_act_cy1 = gcy1;
+    s_act_ly0 = gly0;
+    s_act_ly1 = gly1;
     s_prev_dirty = false;
 
     int64_t dt_ms = (esp_timer_get_time() - t0) / 1000;
@@ -479,7 +482,7 @@ void uc8279_fast_submit_bottom(const uint8_t *bot_fb_2bpp, int x0, int ly0, int 
     const profile_cfg_t *p = &s_profiles[s_profile];
 
     /* Copy updated rows into s_target_fb (only dirty y range) and update reversal overdrive
-     * in controller-scan-order s_px_state[x * X4_KB_H + cx] (cx = 399 - ly). */
+     * in controller-scan-order s_px_state[cy * X4_KB_H + ly] (cy = 479 - x, cx = 400 + ly). */
     const int b0 = x0 >> 2;
     const int b1 = x1 >> 2;
     const int row_stride = X4_KB_W / 4;
@@ -488,16 +491,14 @@ void uc8279_fast_submit_bottom(const uint8_t *bot_fb_2bpp, int x0, int ly0, int 
         uint8_t *dst = s_target_fb + ly * row_stride;
         memcpy(dst + b0, src + b0, (size_t)(b1 - b0 + 1));
     }
-    const int cx0 = 399 - ly1;
-    const int cx1 = 399 - ly0;
     for (int x = x0; x <= x1; ++x) {
-        uint8_t *st_col = s_px_state + x * X4_KB_H;
+        int cy = (X4_KB_W - 1) - x;
+        uint8_t *st_col = s_px_state + cy * X4_KB_H;
         const int x_byte = x >> 2;
         const unsigned x_shift = (unsigned)(x & 3) * 2;
-        for (int cx = cx0; cx <= cx1; ++cx) {
-            int ly = 399 - cx;
+        for (int ly = ly0; ly <= ly1; ++ly) {
             uint8_t sh = (s_target_fb[ly * row_stride + x_byte] >> x_shift) & 3u;
-            uint8_t st = st_col[cx];
+            uint8_t st = st_col[ly];
             uint8_t cur = ST_CUR(st);
             uint8_t ovr = ST_OVR(st);
             uint8_t prev_dst = ST_DST(st);
@@ -509,15 +510,15 @@ void uc8279_fast_submit_bottom(const uint8_t *bot_fb_2bpp, int x0, int ly0, int 
                     ovr = 0;
                 }
                 bool act = (cur != p->target[sh] || ovr > 0);
-                st_col[cx] = ST_PACK(cur, sh, ovr, act);
+                st_col[ly] = ST_PACK(cur, sh, ovr, act);
                 if (act) {
                     if (!s_has_active) {
                         s_has_active = true;
-                        s_act_x0 = s_act_x1 = x;
+                        s_act_cy0 = s_act_cy1 = cy;
                         s_act_ly0 = s_act_ly1 = ly;
                     } else {
-                        if (x < s_act_x0) s_act_x0 = x;
-                        if (x > s_act_x1) s_act_x1 = x;
+                        if (cy < s_act_cy0) s_act_cy0 = cy;
+                        if (cy > s_act_cy1) s_act_cy1 = cy;
                         if (ly < s_act_ly0) s_act_ly0 = ly;
                         if (ly > s_act_ly1) s_act_ly1 = ly;
                     }
@@ -525,11 +526,11 @@ void uc8279_fast_submit_bottom(const uint8_t *bot_fb_2bpp, int x0, int ly0, int 
             } else if (st & ST_ACTIVE) {
                 if (!s_has_active) {
                     s_has_active = true;
-                    s_act_x0 = s_act_x1 = x;
+                    s_act_cy0 = s_act_cy1 = cy;
                     s_act_ly0 = s_act_ly1 = ly;
                 } else {
-                    if (x < s_act_x0) s_act_x0 = x;
-                    if (x > s_act_x1) s_act_x1 = x;
+                    if (cy < s_act_cy0) s_act_cy0 = cy;
+                    if (cy > s_act_cy1) s_act_cy1 = cy;
                     if (ly < s_act_ly0) s_act_ly0 = ly;
                     if (ly > s_act_ly1) s_act_ly1 = ly;
                 }
@@ -551,40 +552,40 @@ esp_err_t uc8279_fast_step(uc8279_scan_stats_t *stats)
     int64_t t_start = esp_timer_get_time();
     const profile_cfg_t *p = &s_profiles[s_profile];
 
-    /* Clamp dirty window strictly inside bottom 480x400 half (ly: 0..399 -> cx: 0..399).
+    /* Clamp dirty window strictly inside bottom 480x400 half (ly: 0..399 -> cx: 400..799, cb: 50..99).
      * Union with previous scan's driven window so any pixel that settled on the previous scan
      * is explicitly cleared to OLD=0, NEW=0 (HOLD) in UC8279 RAM before DRF fires. */
-    int x0 = s_act_x0 < 0 ? 0 : s_act_x0;
-    int x1 = s_act_x1 >= X4_KB_W ? X4_KB_W - 1 : s_act_x1;
+    int cy0 = s_act_cy0 < 0 ? 0 : s_act_cy0;
+    int cy1 = s_act_cy1 >= X4_KB_W ? X4_KB_W - 1 : s_act_cy1;
     int ly0 = s_act_ly0 < 0 ? 0 : s_act_ly0;
     int ly1 = s_act_ly1 >= X4_KB_H ? X4_KB_H - 1 : s_act_ly1;
 
-    uint16_t cx_b0 = (uint16_t)((399 - ly1) >> 3); /* 0..49 */
-    uint16_t cx_b1 = (uint16_t)((399 - ly0) >> 3); /* 0..49 */
-    if (cx_b1 > 49) cx_b1 = 49;
+    uint16_t cx_b0 = (uint16_t)(50u + (unsigned)(ly0 >> 3)); /* 50..99 */
+    uint16_t cx_b1 = (uint16_t)(50u + (unsigned)(ly1 >> 3)); /* 50..99 */
+    if (cx_b1 > 99) cx_b1 = 99;
 
     if (s_prev_dirty) {
-        if (s_prev_x0 < x0) x0 = s_prev_x0;
-        if (s_prev_x1 > x1) x1 = s_prev_x1;
+        if (s_prev_cy0 < cy0) cy0 = s_prev_cy0;
+        if (s_prev_cy1 > cy1) cy1 = s_prev_cy1;
         if (s_prev_cxb0 < cx_b0) cx_b0 = s_prev_cxb0;
         if (s_prev_cxb1 > cx_b1) cx_b1 = s_prev_cxb1;
     }
     uint16_t row_bytes = (uint16_t)(cx_b1 - cx_b0 + 1);
-    uint16_t gates = (uint16_t)(x1 - x0 + 1);
+    uint16_t gates = (uint16_t)(cy1 - cy0 + 1);
 
     /* Pack OLD (black pulse = 1) and NEW (white pulse = 1) planes for ONLY this dirty box,
      * while advancing per-pixel optical position and computing the next active bounding box. */
     uint32_t active_now = 0;
     bool next_any = false;
-    int nx0 = X4_KB_W, nx1 = -1, nly0 = X4_KB_H, nly1 = -1;
-    int drv_x0 = X4_KB_W, drv_x1 = -1;
-    uint16_t drv_cxb0 = 50, drv_cxb1 = 0;
+    int ncy0 = X4_KB_W, ncy1 = -1, nly0 = X4_KB_H, nly1 = -1;
+    int drv_cy0 = X4_KB_W, drv_cy1 = -1;
+    uint16_t drv_cxb0 = 100, drv_cxb1 = 50;
 
     for (int gi = 0; gi < gates; ++gi) {
-        int x = x0 + gi;
+        int cy = cy0 + gi;
         uint8_t *old_row = s_old_plane + (size_t)gi * row_bytes;
         uint8_t *new_row = s_new_plane + (size_t)gi * row_bytes;
-        uint8_t *stp = &s_px_state[x * X4_KB_H + cx_b0 * 8u];
+        uint8_t *stp = &s_px_state[cy * X4_KB_H + (cx_b0 - 50u) * 8u];
         for (uint16_t bi = 0; bi < row_bytes; ++bi) {
             uint16_t cb = cx_b0 + bi;
             /* Fast 8-pixel skip: if none of the 8 pixels have ST_ACTIVE (bit 7), output 0,0 in 2 cycles! */
@@ -625,15 +626,15 @@ esp_err_t uc8279_fast_step(uc8279_scan_stats_t *stats)
 
                 bool still = (cur != tgt || ovr > 0);
                 *stp = ST_PACK(cur, dst, ovr, still);
-                if (x < drv_x0) drv_x0 = x;
-                if (x > drv_x1) drv_x1 = x;
+                if (cy < drv_cy0) drv_cy0 = cy;
+                if (cy > drv_cy1) drv_cy1 = cy;
                 if (cb < drv_cxb0) drv_cxb0 = cb;
                 if (cb > drv_cxb1) drv_cxb1 = cb;
                 if (still) {
-                    int ly = 399 - (int)(cb * 8u + bit);
+                    int ly = (int)((cb - 50u) * 8u + bit);
                     next_any = true;
-                    if (x < nx0) nx0 = x;
-                    if (x > nx1) nx1 = x;
+                    if (cy < ncy0) ncy0 = cy;
+                    if (cy > ncy1) ncy1 = cy;
                     if (ly < nly0) nly0 = ly;
                     if (ly > nly1) nly1 = ly;
                 }
@@ -644,8 +645,8 @@ esp_err_t uc8279_fast_step(uc8279_scan_stats_t *stats)
     }
 
     s_has_active = next_any;
-    s_act_x0 = nx0;
-    s_act_x1 = nx1;
+    s_act_cy0 = ncy0;
+    s_act_cy1 = ncy1;
     s_act_ly0 = nly0;
     s_act_ly1 = nly1;
 
@@ -656,25 +657,25 @@ esp_err_t uc8279_fast_step(uc8279_scan_stats_t *stats)
     esp_err_t err = uc_enter_fast_mode();
     if (err != ESP_OK) return err;
 
-    /* Upload OLD (0x10) and NEW (0x13) strictly for the dirty partial window inside y=400..799. */
+    /* Upload OLD (0x10) and NEW (0x13) strictly for the dirty partial window inside y=400..799 (cx=400..799). */
     const size_t plane_bytes = (size_t)gates * row_bytes;
-    err = uc_partial_window(cx_b0, cx_b1, (uint16_t)x0, (uint16_t)x1);
+    err = uc_partial_window(cx_b0, cx_b1, (uint16_t)cy0, (uint16_t)cy1);
     if (err == ESP_OK) err = uc_cmd(UC_DTM1_OLD, s_old_plane, plane_bytes);
     if (err == ESP_OK) err = uc_cmd(UC_PTOUT, NULL, 0);
 
-    if (err == ESP_OK) err = uc_partial_window(cx_b0, cx_b1, (uint16_t)x0, (uint16_t)x1);
+    if (err == ESP_OK) err = uc_partial_window(cx_b0, cx_b1, (uint16_t)cy0, (uint16_t)cy1);
     if (err == ESP_OK) err = uc_cmd(UC_DTM2_NEW, s_new_plane, plane_bytes);
     if (err == ESP_OK) err = uc_cmd(UC_PTOUT, NULL, 0);
 
     /* Track which pixels now have non-zero OLD/NEW in controller RAM. */
-    s_prev_dirty = (drv_x0 <= drv_x1);
-    s_prev_x0 = drv_x0;
-    s_prev_x1 = drv_x1;
+    s_prev_dirty = (drv_cy0 <= drv_cy1);
+    s_prev_cy0 = drv_cy0;
+    s_prev_cy1 = drv_cy1;
     s_prev_cxb0 = drv_cxb0;
     s_prev_cxb1 = drv_cxb1;
 
     /* Configure fast register LUT + VCOM + fast scan clock (PLL=0x0F) and trigger DRF on window. */
-    if (err == ESP_OK) err = uc_partial_window(cx_b0, cx_b1, (uint16_t)x0, (uint16_t)x1);
+    if (err == ESP_OK) err = uc_partial_window(cx_b0, cx_b1, (uint16_t)cy0, (uint16_t)cy1);
     static const uint8_t psr_reg[2] = {0x37, 0x4D};
     if (err == ESP_OK) err = uc_cmd(UC_PSR, psr_reg, sizeof(psr_reg));
     if (err == ESP_OK) err = uc_cmd1(UC_VDCS, 0x24);
@@ -699,14 +700,14 @@ esp_err_t uc8279_fast_step(uc8279_scan_stats_t *stats)
      * (<1 ms SPI, no DRF) so the next burst starts with a 100% clean HOLD RAM everywhere. */
     if (err == ESP_OK && !s_has_active && s_prev_dirty) {
         uint16_t clr_rb = (uint16_t)(s_prev_cxb1 - s_prev_cxb0 + 1);
-        uint16_t clr_g = (uint16_t)(s_prev_x1 - s_prev_x0 + 1);
+        uint16_t clr_g = (uint16_t)(s_prev_cy1 - s_prev_cy0 + 1);
         size_t clr_bytes = (size_t)clr_g * clr_rb;
         memset(s_old_plane, 0, clr_bytes);
-        if (uc_partial_window(s_prev_cxb0, s_prev_cxb1, (uint16_t)s_prev_x0, (uint16_t)s_prev_x1) == ESP_OK) {
+        if (uc_partial_window(s_prev_cxb0, s_prev_cxb1, (uint16_t)s_prev_cy0, (uint16_t)s_prev_cy1) == ESP_OK) {
             (void)uc_cmd(UC_DTM1_OLD, s_old_plane, clr_bytes);
             (void)uc_cmd(UC_PTOUT, NULL, 0);
         }
-        if (uc_partial_window(s_prev_cxb0, s_prev_cxb1, (uint16_t)s_prev_x0, (uint16_t)s_prev_x1) == ESP_OK) {
+        if (uc_partial_window(s_prev_cxb0, s_prev_cxb1, (uint16_t)s_prev_cy0, (uint16_t)s_prev_cy1) == ESP_OK) {
             (void)uc_cmd(UC_DTM2_NEW, s_old_plane, clr_bytes);
             (void)uc_cmd(UC_PTOUT, NULL, 0);
         }

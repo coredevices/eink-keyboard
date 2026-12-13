@@ -25,6 +25,7 @@ enum {
     X4_KB_CTL_CLEAR         = 8,
     X4_KB_CTL_CLEAN         = 11,
     X4_KB_CTL_CYCLE_PROFILE = 12,
+    X4_KB_CTL_DUMP_STATE    = 13,
 };
 
 void x4_keyboard_push_event(uint8_t type, uint8_t code);

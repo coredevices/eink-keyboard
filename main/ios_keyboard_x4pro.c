@@ -131,6 +131,20 @@ typedef struct {
 } chat_msg_t;
 
 typedef struct {
+    bool active;
+    bool committed;
+    uint8_t id;
+    uint8_t page;
+    int key_idx;
+    key_kind_t kind;
+    char ch;
+    int16_t down_x;
+    int16_t down_y;
+} finger_slot_t;
+
+#define MAX_FINGERS 5
+
+typedef struct {
     char text[TEXT_MAX + 1];
     size_t text_len;
     uint32_t text_gen;
@@ -163,10 +177,8 @@ typedef struct {
     int chat_count;
     bool next_outgoing;
 
-    /* Active capacitive touch tracking */
-    bool touch_active;
-    uint8_t touch_id;
-    int touch_key_idx;
+    /* Per-ID multi-touch finger tracker (supports fast 2-thumb rollover without drops/doubles) */
+    finger_slot_t fingers[MAX_FINGERS];
     int64_t bksp_next_us;
 } x4_kb_state_t;
 
@@ -961,6 +973,9 @@ static void push_chat_message(x4_kb_state_t *st, const char *msg)
     slot->outgoing = st->next_outgoing;
     st->next_outgoing = !st->next_outgoing; /* Alternate right / left each message! */
     st->dirty_chat = true;
+#ifndef HOST_PREVIEW
+    ESP_LOGI("x4_kb", "X4_SENT|side=%s|msg=%s", slot->outgoing ? "R" : "L", slot->text);
+#endif
 }
 
 static void send_current_message(x4_kb_state_t *st, int64_t now_us)
@@ -1285,6 +1300,13 @@ static void handle_control(x4_kb_state_t *st, uint8_t ctl, int64_t now_us)
         st->last_type_us = now_us;
         break;
     }
+    case X4_KB_CTL_DUMP_STATE: {
+        const char *last_msg = (st->chat_count > 0) ? st->chat[st->chat_count - 1].text : "";
+        ESP_LOGI(TAG, "X4_STATE|text=%s|chat_n=%d|last=%s|drop=%lu",
+                 st->text, st->chat_count, last_msg,
+                 (unsigned long)gt911_touch_dropped_count());
+        break;
+    }
     default:
         break;
     }
@@ -1388,43 +1410,34 @@ static void handle_quicktype_tap(x4_kb_state_t *st, int slot_idx, int64_t now_us
     }
 }
 
-static void commit_touch_key(x4_kb_state_t *st, int key_idx, int64_t now_us)
+static void commit_finger_slot(x4_kb_state_t *st, finger_slot_t *s, int64_t now_us)
 {
-    bool upper = (st->page == 0) && (st->shift_held || st->shift_once || st->caps_lock);
-    kb_key_t keys[36];
-    unsigned nkeys = build_page_keys(st->page, upper, keys);
-    if (key_idx < 0 || (unsigned)key_idx >= nkeys) return;
+    if (!s->active || s->committed || s->key_idx < 0) return;
+    s->committed = true;
 
-    const kb_key_t *k = &keys[key_idx];
-    if (k->kind == KEY_CHAR) {
-        release_key_popup(st, st->page, (uint8_t)key_idx, now_us);
-        append_char(st, k->ch, now_us);
-        if (st->page == 0 && st->shift_once && !st->caps_lock) {
+    if (s->kind == KEY_CHAR) {
+        release_key_popup(st, s->page, (uint8_t)s->key_idx, now_us);
+        append_char(st, s->ch, now_us);
+        if (s->page == 0 && st->shift_once && !st->caps_lock) {
             st->shift_once = false;
         }
-    } else if (k->kind == KEY_SPACE) {
+    } else if (s->kind == KEY_SPACE) {
         st->mod_held[KEY_SPACE] = false;
         append_char(st, ' ', now_us);
         if (st->page != 0 && st->auto_page) {
             st->page = 0;
             st->auto_page = false;
         }
-    } else if (k->kind == KEY_RETURN) {
+    } else if (s->kind == KEY_RETURN) {
         st->mod_held[KEY_RETURN] = false;
         append_char(st, '\r', now_us);
     } else {
-        st->mod_held[k->kind] = false;
+        st->mod_held[s->kind] = false;
     }
 }
 
-static void begin_touch_key(x4_kb_state_t *st, int key_idx, int64_t now_us)
+static void begin_touch_key(x4_kb_state_t *st, const kb_key_t *k, int key_idx, int64_t now_us)
 {
-    bool upper = (st->page == 0) && (st->shift_held || st->shift_once || st->caps_lock);
-    kb_key_t keys[36];
-    unsigned nkeys = build_page_keys(st->page, upper, keys);
-    if (key_idx < 0 || (unsigned)key_idx >= nkeys) return;
-
-    const kb_key_t *k = &keys[key_idx];
     if (k->kind == KEY_CHAR) {
         spawn_popup(st, st->page, (uint8_t)key_idx, k->ch, true, now_us);
         st->last_type_us = now_us;
@@ -1463,6 +1476,25 @@ static void begin_touch_key(x4_kb_state_t *st, int key_idx, int64_t now_us)
     }
 }
 
+static finger_slot_t *find_finger_slot(x4_kb_state_t *st, uint8_t id)
+{
+    for (int i = 0; i < MAX_FINGERS; ++i) {
+        if (st->fingers[i].active && st->fingers[i].id == id) return &st->fingers[i];
+    }
+    return NULL;
+}
+
+static finger_slot_t *alloc_finger_slot(x4_kb_state_t *st)
+{
+    for (int i = 0; i < MAX_FINGERS; ++i) {
+        if (!st->fingers[i].active) return &st->fingers[i];
+    }
+    /* Fallback: evict slot 0 cleanly if >5 simultaneous touches somehow arrive */
+    commit_finger_slot(st, &st->fingers[0], esp_timer_get_time());
+    st->fingers[0].active = false;
+    return &st->fingers[0];
+}
+
 static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64_t now_us)
 {
     static bool prev_home = false;
@@ -1471,121 +1503,136 @@ static void handle_touch_frame(x4_kb_state_t *st, const gt911_frame_t *tf, int64
     }
     prev_home = tf->home_pressed;
 
-    if (tf->count == 0) {
-        if (st->touch_active) {
-            if (st->touch_key_idx >= 0) {
-                commit_touch_key(st, st->touch_key_idx, now_us);
+    /* 1) Process lifted fingers FIRST (any active slot whose ID is no longer present in tf->pts). */
+    for (int i = 0; i < MAX_FINGERS; ++i) {
+        finger_slot_t *s = &st->fingers[i];
+        if (!s->active) continue;
+        bool still_down = false;
+        for (uint8_t j = 0; j < tf->count; ++j) {
+            if (tf->pts[j].id == s->id) {
+                still_down = true;
+                break;
             }
-            st->touch_active = false;
-            st->touch_key_idx = -1;
-            st->bksp_next_us = 0;
         }
-        return;
-    }
-
-    /* Multi-touch two-thumb rollover: if a second finger lands while thumb #1 is still down,
-     * immediately commit thumb #1's key and track thumb #2! */
-    const gt911_point_t *pt = &tf->pts[0];
-    bool is_new_finger = !st->touch_active;
-    if (st->touch_active) {
-        const gt911_point_t *same = NULL;
-        const gt911_point_t *newer = NULL;
-        for (uint8_t i = 0; i < tf->count; ++i) {
-            if (tf->pts[i].id == st->touch_id) same = &tf->pts[i];
-            else if (tf->pts[i].y >= BOT_Y0) newer = &tf->pts[i];
-        }
-        if (newer) {
-            if (st->touch_key_idx >= 0) {
-                commit_touch_key(st, st->touch_key_idx, now_us);
+        if (!still_down) {
+            if (!s->committed && s->key_idx >= 0) {
+                commit_finger_slot(st, s, now_us);
             }
-            pt = newer;
-            is_new_finger = true;
-        } else if (same) {
-            pt = same;
-            is_new_finger = false;
-        } else {
-            if (st->touch_key_idx >= 0) {
-                commit_touch_key(st, st->touch_key_idx, now_us);
+            if (s->kind == KEY_BKSP) {
+                st->mod_held[KEY_BKSP] = false;
+                st->bksp_next_us = 0;
             }
-            pt = &tf->pts[0];
-            is_new_finger = true;
+            s->active = false;
         }
     }
 
-    int tx = (int)pt->x;
-    int ty = (int)pt->y;
-    if (ty < BOT_Y0) {
-        if (is_new_finger) {
-            st->touch_active = true;
-            st->touch_id = pt->id;
-            st->touch_key_idx = -1;
+    /* 2) Process newly landed fingers (rollover-commits any older uncommitted finger first!). */
+    for (uint8_t j = 0; j < tf->count; ++j) {
+        const gt911_point_t *pt = &tf->pts[j];
+        if (find_finger_slot(st, pt->id) != NULL) continue;
+
+        /* Two-thumb rollover: commit any older uncommitted finger in chronological order
+         * BEFORE hit-testing this new finger so autocorrect bonus & Shift state are up to date! */
+        for (int i = 0; i < MAX_FINGERS; ++i) {
+            if (st->fingers[i].active && !st->fingers[i].committed && st->fingers[i].key_idx >= 0) {
+                commit_finger_slot(st, &st->fingers[i], now_us);
+            }
         }
-        return;
-    }
-    int ly = ty - BOT_Y0;
 
-    if (is_new_finger) {
-        st->touch_active = true;
-        st->touch_id = pt->id;
-        st->touch_key_idx = -1;
-        st->bksp_next_us = 0;
+        finger_slot_t *s = alloc_finger_slot(st);
+        memset(s, 0, sizeof(*s));
+        s->active = true;
+        s->id = pt->id;
+        s->key_idx = -1;
+        s->down_x = (int16_t)pt->x;
+        s->down_y = (int16_t)pt->y;
 
-        /* 1) Top control pills ([Clean], [Clear], [Profile]) */
+        int tx = (int)pt->x;
+        int ty = (int)pt->y;
+        if (ty < BOT_Y0) {
+            s->committed = true;
+            continue;
+        }
+        int ly = ty - BOT_Y0;
+
+        /* Top control pills ([Clean], [Clear], [Profile]) */
         if (ly < TOOLBAR_H) {
-            for (int i = 0; i < 3; ++i) {
-                const tool_btn_t *b = &s_tool_btns[i];
-                if (tx >= b->x - 6 && tx <= b->x + b->w + 6 && ly >= 0 && ly <= TOOLBAR_H + 2) {
-                    handle_control(st, b->ctl, now_us);
-                    return;
+            s->committed = true;
+            for (int b = 0; b < 3; ++b) {
+                const tool_btn_t *btn = &s_tool_btns[b];
+                if (tx >= btn->x - 6 && tx <= btn->x + btn->w + 6 && ly >= 0 && ly <= TOOLBAR_H + 2) {
+                    handle_control(st, btn->ctl, now_us);
+                    break;
                 }
             }
-            return;
+            continue;
         }
 
-        /* 2) Generous circular Send button hitbox inside composer pill */
+        /* Circular Send button inside composer pill */
         if (ly < QT_Y0) {
+            s->committed = true;
             int sdx = tx - SEND_CX;
             int sdy = ly - SEND_CY;
             if (sdx * sdx + sdy * sdy <= (SEND_R + 16) * (SEND_R + 16)) {
                 send_current_message(st, now_us);
             }
-            return;
+            continue;
         }
 
-        /* 3) 3-slot iOS QuickType suggestion strip */
+        /* 3-slot iOS QuickType suggestion bar */
         if (ly >= QT_Y0 && ly < TRAY_Y0 - 2) {
+            s->committed = true;
             int slot_idx = tx / QT_SLOT_W;
             if (slot_idx < 0) slot_idx = 0;
             if (slot_idx > 2) slot_idx = 2;
             handle_quicktype_tap(st, slot_idx, now_us);
-            return;
+            continue;
         }
 
-        /* 4) Forgiving key hit test with dynamic dictionary bias */
+        /* Forgiving key hit test with dynamic dictionary bias */
         bool upper = (st->page == 0) && (st->shift_held || st->shift_once || st->caps_lock);
         kb_key_t keys[36];
         unsigned nkeys = build_page_keys(st->page, upper, keys);
         int idx = hit_test_key(keys, nkeys, tx, ly, st->next_bonus, st->page == 0);
         if (idx >= 0) {
-            st->touch_key_idx = idx;
-            begin_touch_key(st, idx, now_us);
+            s->page = st->page;
+            s->key_idx = idx;
+            s->kind = keys[idx].kind;
+            s->ch = keys[idx].ch;
+            begin_touch_key(st, &keys[idx], idx, now_us);
+            /* Instant-action modifiers are committed immediately on DOWN. */
+            if (s->kind == KEY_SHIFT || s->kind == KEY_BKSP ||
+                s->kind == KEY_PAGE_123 || s->kind == KEY_PAGE_SYM) {
+                s->committed = true;
+            }
+        } else {
+            s->committed = true;
         }
-        return;
     }
 
-    /* Finger dragged while held: smoothly slide popup across character keys (no dynamic bias on drag). */
-    if (st->touch_key_idx >= 0) {
+    /* 3) Process deliberate finger drags (>= 15 px movement) on still-uncommitted char fingers. */
+    for (uint8_t j = 0; j < tf->count; ++j) {
+        const gt911_point_t *pt = &tf->pts[j];
+        finger_slot_t *s = find_finger_slot(st, pt->id);
+        if (!s || s->committed || s->kind != KEY_CHAR || s->key_idx < 0 || s->page != st->page) continue;
+        if (pt->y < BOT_Y0) continue;
+
+        int dx = (int)pt->x - (int)s->down_x;
+        int dy = (int)pt->y - (int)s->down_y;
+        if (dx * dx + dy * dy < 15 * 15) continue; /* ignore tiny thumb-pad wobble on tap/lift */
+
         bool upper = (st->page == 0) && (st->shift_held || st->shift_once || st->caps_lock);
         kb_key_t keys[36];
         unsigned nkeys = build_page_keys(st->page, upper, keys);
-        if ((unsigned)st->touch_key_idx < nkeys && keys[st->touch_key_idx].kind == KEY_CHAR) {
-            int idx = hit_test_key(keys, nkeys, tx, ly, NULL, false);
-            if (idx >= 0 && idx != st->touch_key_idx && keys[idx].kind == KEY_CHAR) {
-                release_key_popup(st, st->page, (uint8_t)st->touch_key_idx, now_us);
-                st->touch_key_idx = idx;
-                spawn_popup(st, st->page, (uint8_t)idx, keys[idx].ch, true, now_us);
-                st->last_type_us = now_us;
-            }
+        int idx = hit_test_key(keys, nkeys, (int)pt->x, (int)pt->y - BOT_Y0, NULL, false);
+        if (idx >= 0 && idx != s->key_idx && keys[idx].kind == KEY_CHAR) {
+            release_key_popup(st, s->page, (uint8_t)s->key_idx, now_us);
+            s->key_idx = idx;
+            s->ch = keys[idx].ch;
+            s->down_x = (int16_t)pt->x;
+            s->down_y = (int16_t)pt->y;
+            spawn_popup(st, st->page, (uint8_t)idx, s->ch, true, now_us);
+            st->last_type_us = now_us;
         }
     }
 }
@@ -1638,7 +1685,6 @@ void x4_keyboard_run(void)
     x4_kb_state_t st;
     memset(&st, 0, sizeof(st));
     st.shift_once = true;
-    st.touch_key_idx = -1;
     st.last_type_us = esp_timer_get_time();
     snprintf(st.profile_label, sizeof(st.profile_label), "%s",
              uc8279_fast_profile_name(uc8279_fast_get_profile()));
@@ -1665,16 +1711,17 @@ void x4_keyboard_run(void)
     for (;;) {
         int64_t now_us = esp_timer_get_time();
 
-        /* 1) Drain GT911 touchscreen frames */
+        /* 1) Drain ALL queued GT911 touchscreen frames captured by Core-1 reader (or USB inject) */
         gt911_frame_t tf;
-        while (gt911_touch_poll(&tf)) {
-            handle_touch_frame(&st, &tf, now_us);
+        while (gt911_touch_pop(&tf)) {
+            int64_t ev_ts = tf.ts_us ? tf.ts_us : now_us;
+            handle_touch_frame(&st, &tf, ev_ts);
             last_activity_us = now_us;
             ui_dirty_from_input = true;
         }
 
         /* 2) Backspace hold auto-repeat */
-        if (st.touch_active && st.mod_held[KEY_BKSP] && st.bksp_next_us > 0 && now_us >= st.bksp_next_us) {
+        if (st.mod_held[KEY_BKSP] && st.bksp_next_us > 0 && now_us >= st.bksp_next_us) {
             append_char(&st, '\b', now_us);
             st.bksp_next_us = now_us + BKSP_REPEAT_PERIOD_US;
             last_activity_us = now_us;

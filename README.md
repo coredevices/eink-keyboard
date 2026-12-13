@@ -19,7 +19,11 @@ Built on top of [kuslota/InkBoy](https://github.com/kuslota/InkBoy) (`epd_fast` 
 Supported boards:
 - **Waveshare ESP32-S3-ePaper-1.54 V2** (`esp32s3`, 200×200 SSD1681, 8 MB flash, 8 MB Octal PSRAM, ES8311 speaker, USB-Serial/JTAG)
 - **SQFMI Watchy v1.0** (`esp32` ESP32-PICO-D4, 200×200 SSD1681, 4 MB flash, no PSRAM, CP2104 UART0, VSPI SCK=18/MOSI=23/CS=5/DC=10/RST=9/BUSY=19; top-left GPIO25 = Clean Refresh, bottom-left GPIO26 = Clear)
-- **Xteink X4 Pro** (`esp32s3`, `-DBOARD=x4pro`, 480×800 UC8279 `0x68` + GT911 capacitive touchscreen @ `0x5D`, 16 MB flash, 8 MB Octal PSRAM, USB-Serial/JTAG; active fast refresh strictly constrained to bottom `480×400` half `y = 400..799` with static top half at 0 V; Back GPIO0 = Clean Refresh, Down GPIO7 = Clear, Up GPIO3 = cycle `2F-4G`/`1F-MAX`/`4F-HI` drive profile)
+- **Xteink X4 Pro** (`esp32s3`, `-DBOARD=x4pro`, 480×800 UC8279 `0x68` + GT911 capacitive touchscreen @ `0x5D`, 16 MB flash, 8 MB Octal PSRAM, USB-Serial/JTAG):
+  - Active fast 4-shade grayscale refresh strictly constrained to the bottom `480×400` half (`y = 400..799`), with asymmetric 1F-black/3F-white clearing + bounce-through-white so teardrop callouts leave zero ghosting.
+  - Dedicated Core-1 interrupt-driven GT911 touch reader + 5-finger per-ID multi-touch rollover (verified 15+ taps/sec with 0 dropped keys, even mid-scan).
+  - Forgiving touch hitboxes with dynamic next-letter bias + 5,231-word keyboard-weighted autocorrect & 3-slot QuickType bar + alternating iMessage chat bubbles in the top half (`y = 56..399`) on Send (`↑` or `return`).
+  - Back GPIO0 = Clean Refresh, Down GPIO7 = Clear, Up GPIO3 = cycle `CLEAN`/`FAST`/`CRISP` drive profile.
 
 ## Build & Flash (ESP-IDF v5.5+)
 
@@ -93,6 +97,7 @@ python3 tools/gen_ios_font.py
 
 - `0xA7 0x01 <ascii>`: Key down (`0x20..0x7E`, `0x08` Backspace, `0x0D` Return)
 - `0xA7 0x02 <ascii>`: Key up
-- `0xA7 0x03 <ctl>`: Control (`1/2` Shift down/up, `3/4` Caps on/off, `5/6/7` page 123/#+=/ABC, `8` Clear, `9/10` Sound on/off, `11` Clean full refresh)
+- `0xA7 0x03 <ctl>`: Control (`1/2` Shift down/up, `3/4` Caps on/off, `5/6/7` page 123/#+=/ABC, `8` Clear, `9/10` Sound on/off, `11` Clean full refresh, `12` Cycle X4 Pro profile, `13` Dump X4 Pro state)
+- `0xA8 <count> [<id> <x:le16> <y:le16>]*count`: Inject simulated GT911 touch frames into X4 Pro (`tools/test_fast_touch.py`; `0xA8 0xFF` queries state)
 - `0xA6 0x01`: Hardware `INPUT_BACK` (return to InkBoy Home / back in menus)
 - `0xA5 <mask>`: 8-bit Game Boy button mask (`web_gamepad.py`)
